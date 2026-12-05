@@ -2,7 +2,16 @@
 
 To maintain maintainability and allow per-client tunability, Scrawly will adopt a centralized `Thresholds` configuration to replace magic numbers embedded directly within check implementations. 
 
-## Single Source of Truth
+## Editorial tag ranges in the desktop app
+
+Profiles → Content → Tag length ranges sets character bounds for title, description and each heading level.
+The initial ranges are 50–65 for title and 130–160 for description. Each heading level starts with both bounds disabled.
+Zero disables an individual bound. Equality with a bound is accepted. A new audit records the selected profile in its crawl configuration.
+The Issues view reports the measured text length. The snippet preview estimates layout separately.
+D12 and D13 count H1 elements; D16 reports empty headings. The page inventory also shows the H1 count.
+Older audits retain their recorded findings and may have omitted empty headings during extraction.
+
+## Original design proposal
 We propose creating `config/thresholds.py` to house the `Thresholds` dataclass specified in the detection logic. This object will be loaded during crawl initialization and attached to the `SiteContext` as `site.thresholds`.
 
 ```python

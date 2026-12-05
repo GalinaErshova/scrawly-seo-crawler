@@ -185,3 +185,8 @@
   .iss-row { grid-template-columns: 3px 1fr auto; }
   .iss-sevlab, .iss-impact { display: none; }
 }
+
+.iss-evidence-scroll { overflow: auto; max-height: 22rem; }
+.iss-evidence-table { width: 100%; border-collapse: collapse; text-align: left; font-size: var(--text-sm); }
+.iss-evidence-table td, .iss-evidence-table th { padding: 5px 8px; border-bottom: 1px solid var(--border-color); vertical-align: top; }
+.iss-evidence-table td.mono { overflow-wrap: anywhere; }

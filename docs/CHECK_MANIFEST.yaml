@@ -405,20 +405,20 @@ checks:
     blocked_by: requires site-level context
   - check_id: D03
     domain: "On-page \u2014 titles, meta, headings"
-    title: Title too long (>~60 chars / ~575px)
-    description: 'Detects: Title too long (>~60 chars / ~575px)'
-    why_it_matters: Truncated in SERP
-    default_severity: Low
-    fix_tier: AUTO
+    title: "Title above the configured character limit"
+    description: "Title above the configured character limit"
+    why_it_matters: "This text is outside the editorial range selected for the audit."
+    default_severity: Info
+    fix_tier: REVIEW
     data_source: C
     fix_template: null
   - check_id: D04
     domain: "On-page \u2014 titles, meta, headings"
-    title: Title too short (<~30 chars)
-    description: 'Detects: Title too short (<~30 chars)'
-    why_it_matters: Under-optimized
-    default_severity: Low
-    fix_tier: AUTO
+    title: "Title below the configured character limit"
+    description: "Title below the configured character limit"
+    why_it_matters: "This text is outside the editorial range selected for the audit."
+    default_severity: Info
+    fix_tier: REVIEW
     data_source: C
     fix_template: null
   - check_id: D05
@@ -432,10 +432,10 @@ checks:
     fix_template: null
   - check_id: D06
     domain: "On-page \u2014 titles, meta, headings"
-    title: Title same as H1 (exact) on all pages
-    description: 'Detects: Title same as H1 (exact) on all pages'
-    why_it_matters: Missed keyword coverage
-    default_severity: Low
+    title: "Title matches H1 across comparable pages"
+    description: "Title matches H1 across comparable pages"
+    why_it_matters: "Matching titles and H1s can be appropriate for the page."
+    default_severity: Info
     fix_tier: REVIEW
     data_source: C
     fix_template: null
@@ -443,9 +443,9 @@ checks:
     blocked_by: requires site-level context
   - check_id: D07
     domain: "On-page \u2014 titles, meta, headings"
-    title: Missing meta description
-    description: 'Detects: Missing meta description'
-    why_it_matters: Google auto-generates; lost CTR control
+    title: "Missing meta description"
+    description: "Missing meta description"
+    why_it_matters: "A description can help the search engine choose a relevant snippet."
     default_severity: Medium
     fix_tier: AUTO
     data_source: C
@@ -463,20 +463,20 @@ checks:
     blocked_by: requires site-level context
   - check_id: D09
     domain: "On-page \u2014 titles, meta, headings"
-    title: Meta description too thin for AI
-    description: "Detects: meta description present but too short to give AI or searchers useful context"
-    why_it_matters: Little context for AI assistants and searchers
-    default_severity: Low
-    fix_tier: AUTO
+    title: "Meta description below the configured character limit"
+    description: "Meta description below the configured character limit"
+    why_it_matters: "This text is outside the editorial range selected for the audit."
+    default_severity: Info
+    fix_tier: REVIEW
     data_source: C
     fix_template: null
   - check_id: D10
     domain: "On-page \u2014 titles, meta, headings"
-    title: Meta description too short
-    description: "Detects: (folded into D09 \u2014 meta description too thin for AI)"
-    why_it_matters: Under-used real estate
-    default_severity: Low
-    fix_tier: AUTO
+    title: "Meta description above the configured character limit"
+    description: "Meta description above the configured character limit"
+    why_it_matters: "This text is outside the editorial range selected for the audit."
+    default_severity: Info
+    fix_tier: REVIEW
     data_source: C
     fix_template: null
   - check_id: D11
@@ -490,19 +490,19 @@ checks:
     fix_template: null
   - check_id: D12
     domain: "On-page \u2014 titles, meta, headings"
-    title: Missing H1
-    description: 'Detects: Missing H1'
-    why_it_matters: Lost relevance signal
+    title: "No H1 on the page"
+    description: "No H1 on the page"
+    why_it_matters: "A main heading helps readers identify the topic."
     default_severity: Medium
     fix_tier: REVIEW
     data_source: C
     fix_template: null
   - check_id: D13
     domain: "On-page \u2014 titles, meta, headings"
-    title: Multiple H1s
-    description: 'Detects: Multiple H1s'
-    why_it_matters: Diluted primary topic (context-dependent)
-    default_severity: Low
+    title: "More than one H1 on the page"
+    description: "More than one H1 on the page"
+    why_it_matters: "Check that readers can identify the main heading."
+    default_severity: Info
     fix_tier: REVIEW
     data_source: C
     fix_template: null
@@ -548,15 +548,15 @@ checks:
     domain: "On-page \u2014 titles, meta, headings"
     title: Meta keywords tag present
     description: 'Detects: Meta keywords tag present'
-    why_it_matters: Legacy/ignored; sometimes spam signal
+    why_it_matters: Google ignores meta keywords. Yandex may use them for query relevance.
     default_severity: Low
     fix_tier: AUTO
     data_source: C
     fix_template: null
   - check_id: D19
     domain: "On-page \u2014 titles, meta, headings"
-    title: Missing/incorrect OG + Twitter Card tags
-    description: 'Detects: Missing/incorrect OG + Twitter Card tags'
+    title: Missing Open Graph preview fields
+    description: 'Detects: Missing Open Graph preview fields'
     why_it_matters: Poor social/preview rendering
     default_severity: Low
     fix_tier: AUTO
@@ -568,6 +568,15 @@ checks:
     description: 'Detects: Missing viewport meta'
     why_it_matters: Mobile rendering broken
     default_severity: High
+    fix_tier: REVIEW
+    data_source: C
+    fix_template: null
+  - check_id: D21
+    domain: "On-page — titles, meta, headings"
+    title: "Heading length outside the configured range"
+    description: "Heading length outside the configured range"
+    why_it_matters: "A heading falls outside the editorial range selected for its level."
+    default_severity: Info
     fix_tier: REVIEW
     data_source: C
     fix_template: null

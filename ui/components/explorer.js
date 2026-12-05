@@ -6,7 +6,7 @@ import { t } from '../i18n.js';
 import { DataGrid } from './data-grid.js';
 import { esc } from './escape.js';
 
-const len = (s) => (s == null ? 0 : String(s).length);
+const len = (s) => Array.from(String(s ?? '').trim()).length;
 const norm = (u) => (u || '').replace(/#.*$/, '').replace(/\/$/, '').toLowerCase();
 const joinArr = (a) => Array.isArray(a) ? a.join(' | ') : (a || '');
 
@@ -44,7 +44,7 @@ const C = {
   meta: { key: 'meta_desc', label: t("Meta Description") },
   metaLen: { key: '_metaLen', label: t("Len") },
   h1: { key: '_h1', label: 'H1' },
-  h1count: { key: '_h1c', label: t("Count") },
+  h1count: { key: '_h1c', label: t("H1 count") },
   canonical: { key: 'canonical', label: 'Canonical', render: (v) => v || ' - ' },
   metaRobots: { key: 'meta_robots', label: 'Meta Robots', render: (v) => v || ' - ' },
   xRobots: { key: 'x_robots', label: 'X-Robots-Tag', render: (v) => v || ' - ' },
@@ -95,20 +95,20 @@ const DIMENSIONS = [
     F('all', 'All', (r) => r),
     F('missing', 'Missing', (r) => r.filter(x => !x.title)),
     F('dup', 'Duplicate', (r) => dupes(r, x => (x.title || '').trim().toLowerCase())),
-    F('long', 'Over 60 Chars', (r) => r.filter(x => len(x.title) > 60)),
-    F('short', 'Below 30 Chars', (r) => r.filter(x => x.title && len(x.title) < 30)),
+    F('long', 'Above profile maximum', (r, limits) => r.filter(x => limits?.title_max_chars > 0 && x._titleLen > limits.title_max_chars)),
+    F('short', 'Below profile minimum', (r, limits) => r.filter(x => x._titleLen > 0 && x._titleLen < limits?.title_min_chars)),
   ]},
   { id: 'meta', label: t("Meta Description"), cols: [C.address, C.meta, C.metaLen], filters: [
     F('all', 'All', (r) => r),
     F('missing', 'Missing', (r) => r.filter(x => !x.meta_desc)),
     F('dup', 'Duplicate', (r) => dupes(r, x => (x.meta_desc || '').trim().toLowerCase())),
-    F('thin', 'Too thin for AI', (r) => r.filter(x => x.meta_desc && len(x.meta_desc) < 120)),
-    F('detailed', 'Detailed (120+)', (r) => r.filter(x => len(x.meta_desc) >= 120)),
+    F('thin', 'Below profile minimum', (r, limits) => r.filter(x => x._metaLen > 0 && x._metaLen < limits?.description_min_chars)),
+    F('long', 'Above profile maximum', (r, limits) => r.filter(x => limits?.description_max_chars > 0 && x._metaLen > limits.description_max_chars)),
   ]},
   { id: 'h1', label: 'H1', cols: [C.address, C.h1, C.h1count], filters: [
     F('all', 'All', (r) => r),
-    F('missing', 'Missing', (r) => r.filter(x => !(x.h1 && x.h1.length))),
-    F('multi', 'Multiple', (r) => r.filter(x => x.h1 && x.h1.length > 1)),
+    F('missing', 'Missing', (r) => r.filter(x => x._h1c === 0)),
+    F('multi', 'Multiple', (r) => r.filter(x => x._h1c > 1)),
     F('dup', 'Duplicate', (r) => dupes(r, x => joinArr(x.h1).trim().toLowerCase())),
   ]},
   { id: 'directives', label: t("Directives"), cols: [C.address, C.metaRobots, C.xRobots, C.indexable, C.canonical], filters: [
@@ -176,7 +176,7 @@ export class Explorer {
   _count(dimId, filterId) {
     const dim = DIMENSIONS.find(d => d.id === dimId);
     const f = dim && dim.filters.find(x => x.id === filterId);
-    return f ? f.fn(this._base()).length : 0;
+    return f ? f.fn(this._base(), this.limits).length : 0;
   }
 
   // Show only these pages (e.g. the pages an issue affects) until cleared.
@@ -219,7 +219,8 @@ export class Explorer {
       }));
   }
 
-  setRows(rows) {
+  setRows(rows, limits) {
+    this.limits = limits;
     this.focus = null;   // a new data set is never pre-filtered
     // Precompute derived fields so computed columns render AND sort correctly.
     const enriched = (rows || []).map(r => ({
@@ -227,7 +228,7 @@ export class Explorer {
       _titleLen: len(r.title),
       _metaLen: len(r.meta_desc),
       _h1: joinArr(r.h1),
-      _h1c: Array.isArray(r.h1) ? r.h1.length : 0,
+      _h1c: Array.isArray(r.h1) ? r.h1.length : null,
       _hops: (r.redirect_chain || []).length,
       // Enrichment-derived fields (GA4 / spelling / PDF) — flattened so they
       // render + sort in the grid like any other column.
@@ -291,7 +292,7 @@ export class Explorer {
           <button class="ex-focus-clear" type="button">${t("Show all pages")}</button></div>`
       : '';
     this.filterEl.innerHTML = focusBar + dim.filters.map(f => {
-      const count = f.fn(base).length;
+      const count = f.fn(base, this.limits).length;
       return `<button class="ex-chip${f.id === this.filterId ? ' active' : ''}" data-f="${f.id}">
         ${f.label}<span class="ex-chip-n">${count}</span></button>`;
     }).join('');
@@ -315,7 +316,7 @@ export class Explorer {
 
     const filter = dim.filters.find(f => f.id === this.filterId) || dim.filters[0];
     this.grid.columns = dim.cols.filter(c => !this.hiddenCols.has(c.key));
-    this.grid.setData(filter.fn(base));
+    this.grid.setData(filter.fn(base, this.limits));
     this._renderRail();
   }
 }

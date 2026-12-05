@@ -93,6 +93,14 @@ const HELP = {
   embeddings_similarity_threshold: 'Cosine-similarity cutoff for flagging near-identical content by meaning.',
 };
 
+const TAG_RANGES = [
+  { key: 'title', label: 'Title', min: 50, max: 65 },
+  { key: 'description', label: 'Description', min: 130, max: 160 },
+  ...['H1', 'H2', 'H3', 'H4', 'H5', 'H6'].map(label => ({ key: label.toLowerCase(), label, min: 0, max: 0 })),
+];
+
+function rangeKey(tag, side) { return `${tag.key}_${side}_chars`; }
+
 // SF-style tabbed config. type: bool | num | text | ua | select | headers | rules | custom.
 const TABS = [
   { id: 'spider', label: 'Spider', groups: [
@@ -180,6 +188,7 @@ const TABS = [
     ]},
   ]},
   { id: 'content', label: 'Content', groups: [
+    { group: 'Tag length ranges', items: [{ type: 'tag_ranges' }] },
     { group: 'Content area + duplicates', items: [
       { k: 'content_include', label: 'Include elements/classes', type: 'text', hint: 'CSS selector, e.g. main, article' },
       { k: 'content_exclude', label: 'Exclude elements/classes', type: 'text', hint: 'CSS selector, e.g. nav, footer' },
@@ -234,7 +243,7 @@ const TABS = [
 ];
 
 const ITEMS = TABS.flatMap(t => t.groups.flatMap(g => g.items))
-  .filter(f => f.type !== 'custom' && f.type !== 'segments');
+  .filter(f => f.type !== 'custom' && f.type !== 'segments' && f.type !== 'tag_ranges');
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function parseHeaders(text) {
@@ -298,6 +307,12 @@ export class ConfigPanel {
       else if (f.type === 'rules') el.value = (d[f.k] || []).map(r => `${r.pattern} => ${r.replacement}`).join('\n');
       else el.value = d[f.k] ?? '';
     });
+    for (const tag of TAG_RANGES) {
+      for (const side of ['min', 'max']) {
+        const key = rangeKey(tag, side);
+        this.container.querySelector(`[data-k="${key}"]`).value = d[key] ?? tag[side];
+      }
+    }
     this._renderCustom();
   }
 
@@ -312,23 +327,51 @@ export class ConfigPanel {
       else if (f.type === 'rules') out[f.k] = parseRules(el.value);
       else out[f.k] = el.value;
     });
+    for (const tag of TAG_RANGES) {
+      for (const side of ['min', 'max']) {
+        const key = rangeKey(tag, side);
+        out[key] = this.container.querySelector(`[data-k="${key}"]`).valueAsNumber;
+      }
+    }
     return out;
+  }
+
+  _validRanges() {
+    for (const tag of TAG_RANGES) {
+      const [min, max] = ['min', 'max'].map(side =>
+        this.container.querySelector(`[data-k="${rangeKey(tag, side)}"]`));
+      max.setCustomValidity('');
+      if (max.valueAsNumber > 0 && min.valueAsNumber > max.valueAsNumber) {
+        max.setCustomValidity(t('Maximum must be at least the minimum, or zero to disable it.'));
+      }
+      for (const input of [min, max]) {
+        if (!input.checkValidity()) {
+          this._switchTab('content');
+          input.focus();
+          input.reportValidity();
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   async _save() {
     const p = this._current();
-    if (!p) return;
+    if (!p || !this._validRanges()) return;
     try {
-      await fetch(`${this.apiBase}/profiles/${p.id}`, {
+      const response = await fetch(`${this.apiBase}/profiles/${p.id}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ data: { ...this._collect(), ...this._collectCustom() } }),
       });
+      if (!response.ok) throw new Error('Profile save failed');
       toast.show(t('Saved "{name}".', { name: p.name }), 'success');
       await this.load();
     } catch { toast.show(t('Save failed.'), 'error'); }
   }
 
   async _saveAs() {
+    if (!this._validRanges()) return;
     const name = prompt(t('New profile name:'));
     if (!name) return;
     try {
@@ -336,6 +379,7 @@ export class ConfigPanel {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, data: { ...this._collect(), ...this._collectCustom() } }),
       });
+      if (!r.ok) throw new Error('Profile creation failed');
       const p = await r.json();
       this.currentId = p.id;
       toast.show(t('Created "{name}".', { name }), 'success');
@@ -361,6 +405,14 @@ export class ConfigPanel {
   }
 
   _field(f) {
+    if (f.type === 'tag_ranges') {
+      return `<div><p class="cfg-hint">${t('Set editorial bounds in characters. Zero disables that bound.')}</p>
+        <table class="cfg-range-table"><thead><tr><th>${t('Tag')}</th><th>${t('Minimum')}</th><th>${t('Maximum')}</th></tr></thead>
+          <tbody>${TAG_RANGES.map(tag => `<tr><th scope="row">${t(tag.label)}</th>${['min', 'max'].map(side =>
+            `<td><input class="wizard-input cfg-num" type="number" min="0" step="1" required
+              aria-label="${esc(t(side === 'min' ? 'Minimum for {tag}' : 'Maximum for {tag}', { tag: t(tag.label) }))}"
+              data-k="${rangeKey(tag, side)}" value="${tag[side]}"></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    }
     if (f.type === 'segments') {
       return `<div class="cfg-custom-wrap">
         <p class="cfg-hint" style="margin-bottom:10px;">Classify every crawled URL by regex. Rules cascade top-down - the first match wins - so put the most specific rule first. Segments colour the architecture map and filter the Explorer.</p>

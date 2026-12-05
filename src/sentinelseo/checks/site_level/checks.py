@@ -39,6 +39,10 @@ def _base_finding(check_id: str, severity: str, tier: str, url: str, evidence: d
         recommended_fix=fix,
     )
 
+def _first_heading(headings: list[str] | None) -> str:
+    return next((text.strip().lower() for text in headings or [] if text.strip()), "")
+
+
 # D02, D08, D14: Duplicates
 @register_site_level(CheckSpec(check_id="D02", domain="On-page", title="Duplicate titles", description="", why_it_matters="", default_severity="High", fix_tier="REVIEW", data_source="crawl"))
 def check_D02(site: SiteContext) -> Iterable[Finding]:
@@ -69,24 +73,34 @@ def check_D14(site: SiteContext) -> Iterable[Finding]:
     seen: dict[str, list[str]] = {}
     for url, ctx in site.pages.items():
         if ctx.url_row and ctx.url_row.h1 and ctx.url_row.status == 200 and ctx.url_row.indexable:
-            seen.setdefault(ctx.url_row.h1[0].strip().lower(), []).append(url)
+            h1 = _first_heading(ctx.url_row.h1)
+            if h1:
+                seen.setdefault(h1, []).append(url)
 
     for h1, urls in seen.items():
         if len(urls) > 1:
             for u in urls:
                 yield _base_finding("D14", "Low", "REVIEW", u, {"h1": h1, "shared_with": [x for x in urls if x != u]})
 
-@register_site_level(CheckSpec(check_id="D06", domain="On-page", title="Title same as H1", description="", why_it_matters="", default_severity="Low", fix_tier="REVIEW", data_source="crawl"))
+@register_site_level(CheckSpec(check_id="D06", domain="On-page", title="Title matches H1 across comparable pages", description="", why_it_matters="", default_severity="Info", fix_tier="REVIEW", data_source="crawl"))
 def check_D06(site: SiteContext) -> Iterable[Finding]:
-    count, matches = 0, 0
-    for _url, ctx in site.pages.items():
-        if ctx.url_row and ctx.url_row.title and ctx.url_row.h1:
-            count += 1
-            if ctx.url_row.title.strip().lower() == ctx.url_row.h1[0].strip().lower():
-                matches += 1
-    if count > 0 and matches == count:
-        for url in site.pages.keys():
-            yield _base_finding("D06", "Low", "REVIEW", url, {"title_matches_h1_sitewide": True})
+    matches = []
+    for url, ctx in site.pages.items():
+        row = ctx.url_row
+        if not row or not row.title:
+            continue
+        heading = _first_heading(row.h1)
+        if heading:
+            if row.title.strip().lower() != heading:
+                return
+            matches.append(url)
+    for url in matches:
+        yield _base_finding(
+            "D06", "Info", "REVIEW", url, {"title_matches_h1_sitewide": True},
+            "Matching titles and H1s can be appropriate for the page.",
+            "Review whether both labels clearly describe the page.",
+        )
+
 
 @register_site_level(CheckSpec(check_id="E01", domain="Content", title="Exact duplicate", description="", why_it_matters="", default_severity="High", fix_tier="REVIEW", data_source="crawl"))
 def check_E01(site: SiteContext) -> Iterable[Finding]:
@@ -419,8 +433,10 @@ def check_E06(site: SiteContext) -> Iterable[Finding]:
     for url, ctx in site.pages.items():
         r = ctx.url_row
         if r and r.title and r.h1 and r.status == 200 and r.indexable:
-            key = r.title.strip().lower() + "||" + r.h1[0].strip().lower()
-            seen.setdefault(key, []).append(url)
+            h1 = _first_heading(r.h1)
+            if h1:
+                key = r.title.strip().lower() + "||" + h1
+                seen.setdefault(key, []).append(url)
     for _key, urls in seen.items():
         if len(urls) > 1:
             for u in urls:

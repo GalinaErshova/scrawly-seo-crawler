@@ -117,9 +117,7 @@ def _extract_canon(tree: LexborHTMLParser) -> Optional[str]:
 
 def _extract_headings(tree: LexborHTMLParser, level: int) -> List[str]:
     nodes = tree.css(f"h{level}")
-    return [
-        n.text(strip=True) for n in nodes if n.text(strip=True)
-    ]
+    return [node.text().strip() for node in nodes]
 
 
 def _extract_links(tree: LexborHTMLParser, base_url: str) -> tuple[List[str], List[str], List[LinkRef]]:  # noqa: E501
