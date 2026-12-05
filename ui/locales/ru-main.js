@@ -1,4 +1,5 @@
 export default {
+  "this issue": "эта проблема",
   "Continue audit": "Продолжить аудит",
   "Page limit reached": "Достигнут лимит страниц",
   "Page limit reached. You can continue this audit.": "Достигнут лимит страниц. Этот аудит можно продолжить.",

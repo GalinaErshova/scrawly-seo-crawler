@@ -1,4 +1,5 @@
 import { t } from '../i18n.js';
+import { findingText } from './finding-text.js';
 // fix-agent.js — the autonomous "Fix" agent controller.
 //
 // Clicking Fix dispatches an agent that fixes EVERY affected page for an issue.
@@ -73,7 +74,13 @@ export class FixAgent {
     }
 
     if (plan.mode === 'guidance') {
-      this.assistant.say(`**${plan.title}** - ${plan.recommendation}\n\n${t("This one needs a hands-on change; I’ve summarised what to do.")}`);
+      const copy = findingText(issue);
+      const recommendation = plan.recommendation === issue.recommended_fix
+        ? copy.fix
+        : plan.recommendation === issue.why_it_matters
+          ? copy.why
+          : t(plan.recommendation);
+      this.assistant.say(`**${copy.title || plan.title}** - ${recommendation}\n\n${t("This one needs a hands-on change; I’ve summarised what to do.")}`);
       this._reset(btn); btn.dataset.busy = ''; return;
     }
 

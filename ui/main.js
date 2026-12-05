@@ -22,6 +22,7 @@ import { IntegrationsPanel } from './components/integrations-panel.js';
 import { Drawer } from './components/drawer.js';
 import { createHealthScoreRing } from './components/health-score.js';
 import { createIssueCard } from './components/issue-card.js';
+import { findingText } from './components/finding-text.js';
 import { IssuesView } from './components/issues-view.js';
 import { statTile, donut, bars, histogram, stackedBar } from './components/charts.js';
 import { AiAssistant } from './components/ai-assistant.js';
@@ -987,7 +988,7 @@ function openIssuePages(issue) {
     return;
   }
   switchProjectView('view-explorer');
-  explorer.focusOn(ids, issue.title || 'this issue');
+  explorer.focusOn(ids, findingText(issue).title || translate('this issue'));
 }
 
 function wireIssueCardActions(card, issue) {

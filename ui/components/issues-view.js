@@ -1,4 +1,5 @@
 import { locale, t } from '../i18n.js';
+import { findingEvidenceLabel, findingText } from './finding-text.js';
 // ui/components/issues-view.js — Issues & Audits, rebuilt around triage.
 //
 // The question this view has to answer is "what do I fix first?", and the old
@@ -44,7 +45,9 @@ export class IssuesView {
   }
 
   setIssues(issues) {
-    this.issues = (issues || []).map(i => ({ ...i, affected_url_ids: i.affected_url_ids || [] }));
+    this.issues = (issues || []).map(i => ({
+      ...i, affected_url_ids: i.affected_url_ids || [], copy: findingText(i),
+    }));
     this.render();
   }
 
@@ -66,6 +69,8 @@ export class IssuesView {
       (!q ||
         (i.title || '').toLowerCase().includes(q) ||
         (i.why_it_matters || '').toLowerCase().includes(q) ||
+        (i.copy.title || '').toLowerCase().includes(q) ||
+        (i.copy.why || '').toLowerCase().includes(q) ||
         (i.domain || '').toLowerCase().includes(q) ||
         (i.check_id || '').toLowerCase().includes(q))
     );
@@ -73,7 +78,7 @@ export class IssuesView {
       impact: (a, b) => impactOf(b) - impactOf(a),
       pages: (a, b) => b.affected_url_ids.length - a.affected_url_ids.length,
       severity: (a, b) => (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0),
-      title: (a, b) => (a.title || '').localeCompare(b.title || ''),
+      title: (a, b) => (a.copy.title || '').localeCompare(b.copy.title || '', locale),
     }[this.sort];
     return out.sort(by);
   }
@@ -104,8 +109,8 @@ export class IssuesView {
       <span class="iss-bar ${cls(i.severity)}"></span>
       <span class="iss-sevlab ${cls(i.severity)}">${esc(t(i.severity))}</span>
       <div class="iss-main">
-        <div class="iss-title" title="${esc(i.title)}">${esc(i.title)}</div>
-        <div class="iss-why">${esc(i.why_it_matters || t(i.domain || ''))}</div>
+        <div class="iss-title" title="${esc(i.copy.title)}">${esc(i.copy.title)}</div>
+        <div class="iss-why">${esc(i.copy.why || t(i.domain || ''))}</div>
       </div>
       <div class="iss-impact">
         <div class="iss-impact-n">${n}</div>
@@ -130,7 +135,7 @@ export class IssuesView {
     // half (`&lt;` → `&l`) and render as mojibake.
     const ev = i.evidence && Object.keys(i.evidence).length
       ? Object.entries(i.evidence).slice(0, 5)
-          .map(([k, v]) => `${esc(String(k).slice(0, 60))}: ${esc(String(v).slice(0, 160))}`)
+          .map(([k, v]) => `${esc(findingEvidenceLabel(k).slice(0, 60))}: ${esc(String(v).slice(0, 160))}`)
           .join(' · ')
       : '';
     const tierNote = {
@@ -139,8 +144,8 @@ export class IssuesView {
       FLAG: t("Report-only - never auto-applied."),
     }[i.tier] || '';
     return `<div class="iss-detail">
-      ${i.recommended_fix ? `<div class="iss-detail-row"><b>${t("Recommended fix")}</b>${esc(i.recommended_fix)}</div>` : ''}
-      ${i.why_it_matters ? `<div class="iss-detail-row"><b>${t("Why it matters")}</b>${esc(i.why_it_matters)}</div>` : ''}
+      ${i.copy.fix ? `<div class="iss-detail-row"><b>${t("Recommended fix")}</b>${esc(i.copy.fix)}</div>` : ''}
+      ${i.copy.why ? `<div class="iss-detail-row"><b>${t("Why it matters")}</b>${esc(i.copy.why)}</div>` : ''}
       ${ev ? `<div class="iss-detail-row"><b>${t("Evidence")}</b><span class="iss-ev mono">${ev}</span></div>` : ''}
       <div class="iss-tier">
         ${tierNote ? `<span>${esc(tierNote)}</span>` : ''}
@@ -188,7 +193,7 @@ export class IssuesView {
           <div class="iss-triage-list">
             ${top.map(i => `<span class="iss-triage-item" data-jump="${i.id}">
               <span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${SEV_VAR[i.severity]}"></span>
-              ${esc(i.title)} <span class="n">${i.affected_url_ids.length}</span>
+              ${esc(i.copy.title)} <span class="n">${i.affected_url_ids.length}</span>
             </span>`).join('')}
           </div>
         </div>` : ''}

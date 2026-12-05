@@ -175,6 +175,7 @@ export default {
   "This audit cannot start right now.": "Сейчас аудит запустить не удалось.",
   "This fix needs AI. Add an AI provider in Settings first.": "Для этого исправления нужен ИИ. Сначала добавьте провайдера ИИ в настройках.",
   "This issue can’t be auto-fixed.": "Эту проблему нельзя исправить автоматически.",
+  "Follow the recommendation for this issue.": "Выполните рекомендацию по этой проблеме.",
   "This one needs a hands-on change; I’ve summarised what to do.": "Проблему нужно исправить вручную. Краткая инструкция приведена выше.",
   "Try:": "Примеры:",
   "Universal Commerce Protocol": "Торговый протокол UCP",
