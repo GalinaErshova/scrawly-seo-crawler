@@ -3,6 +3,7 @@ import html
 import json
 import os
 import re
+from datetime import timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,7 +12,7 @@ import structlog
 from dotenv import load_dotenv
 
 load_dotenv()  # pick up .env (PSI key, GSC creds, WP fix credentials)
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
@@ -29,6 +30,7 @@ from sentinelseo.crawl.models import (
     UrlRenderDiffRow,
     URLRow,
 )
+from sentinelseo.crawl.outcomes import CrawlSkip
 from sentinelseo.db.migrate import run_migrations
 from sentinelseo.db.models import (
     URL,
@@ -1108,7 +1110,9 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
     render_sample = config.get("render_sample", 0)
     include_patterns = config.get("include_patterns", "")
     exclude_patterns = config.get("exclude_patterns", "")
-    extension_pages = config.get("_extension_pages")
+    retry_pages = config.get("_retry_pages")
+    retry_only = retry_pages is not None
+    extension_pages = retry_pages if retry_only else config.get("_extension_pages")
     extending = extension_pages is not None
     max_pages = int(extension_pages) if extension_pages is not None else config.get("max_pages", 500)
 
@@ -1119,7 +1123,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
             max_depth=max_depth,
             render=js_render,
             user_agent=user_agent,
-            respect_robots=respect_robots,
+            respect_robots=retry_only or respect_robots,
             render_sample=render_sample,
             include_patterns=include_patterns,
             exclude_patterns=exclude_patterns,
@@ -1133,7 +1137,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
             discover_sitemap=config.get("discover_sitemap", True),
             sitemap_only=config.get("sitemap_only", False),
             # SF-parity engine-wired config (Phase 1).
-            robots_mode=config.get("robots_mode", "respect"),
+            robots_mode="respect" if retry_only else config.get("robots_mode", "respect"),
             robots_user_agent=config.get("robots_user_agent", ""),
             remove_parameters=config.get("remove_parameters", ""),
             regex_replace=config.get("regex_replace", []),
@@ -1190,7 +1194,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
             return True
 
         checkpoints = CheckpointStore(crawl_id, save_partial)
-        resolved_target, ai_access, depths, pending, completed = checkpoints.restore()
+        resolved_target, ai_access, depths, pending, completed = checkpoints.restore(retry_only=retry_only)
         skipped: set[str] | None = None
         if extending:
             with SessionLocal() as previous_db:
@@ -1200,13 +1204,15 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
 
         def checkpoint(
             requested: str | None, page: PageResult | None, discovered: list[tuple[str, int]],
+            skip: CrawlSkip | None,
         ) -> None:
             resolved = crawler.telemetry.get("seed_redirected_to") or target_url
             matrix = crawler.ai_access.matrix if crawler.ai_access else None
-            checkpoints.record(requested, page, discovered, resolved, matrix)
+            checkpoints.record(requested, page, discovered, resolved, matrix, skip=skip)
 
         urls, diffs, images, sds = await crawler.crawl_site(
-            target_url, checkpoint=checkpoint, pending=pending if resolved_target else None,
+            target_url, outcome_checkpoint=checkpoint, pending=pending if resolved_target else None,
+            retry_only=retry_only,
             completed=completed, visited=set(depths), visited_depths=depths,
             resolved_start_url=resolved_target, skip_addresses=skipped,
         )
@@ -1519,22 +1525,35 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
         frontier = db.query(CrawlCheckpoint).filter_by(crawl_id=crawl_id)
         limited = frontier.filter_by(processed=False).first() is not None
         final_phase = "limited" if limited else "complete"
+        return_state = config.get("_retry_return_state")
         if crawl_record is not None:
-            crawl_record.run_state = final_phase
-            crawl_record.checkpoint_ai_access = None
-            crawl_record.config = {**crawl_record.config, "_durable_page_limit": True}
-        if limited:
-            # Keep requested addresses and the pending frontier, but compact raw
-            # page results once their projections and findings are durable.
-            frontier.filter_by(processed=True).update(
-                {CrawlCheckpoint.result: None}, synchronize_session=False,
+            crawl_record.run_state = return_state or final_phase
+            if not return_state:
+                crawl_record.checkpoint_ai_access = None
+            final_config = {**crawl_record.config, "_durable_page_limit": True}
+            final_config.pop("_retry_pages", None)
+            final_config.pop("_retry_return_state", None)
+            crawl_record.config = final_config
+        if return_state:
+            # The original interrupted run still needs the raw parser results
+            # when it resumes. Only clear the marker for this completed batch.
+            frontier.filter_by(retry_result=True).update(
+                {CrawlCheckpoint.retry_result: None}, synchronize_session=False,
             )
         else:
-            frontier.delete(synchronize_session=False)
+            # The report and compact outcome metadata are durable. Drop only
+            # the full parser payload (HTML, link graph, etc.).
+            frontier.filter_by(processed=True).update(
+                {CrawlCheckpoint.result: None, CrawlCheckpoint.retry_result: None},
+                synchronize_session=False,
+            )
         db.commit()
 
-        status = "Page limit reached" if limited else "Complete"
-        active_tasks[_task_key(crawl_id)].update(status=status, progress=100, phase=final_phase)
+        if return_state:
+            active_tasks.pop(_task_key(crawl_id), None)
+        else:
+            status = "Page limit reached" if limited else "Complete"
+            active_tasks[_task_key(crawl_id)].update(status=status, progress=100, phase=final_phase)
     except Exception as e:
         if db is not None:
             db.rollback()
@@ -2240,6 +2259,109 @@ async def extend_audit(
     active_tasks[_task_key(crawl_id)] = {"status": "Extending...", "progress": 0, "phase": "starting"}
     background_tasks.add_task(_run_crawl_task, crawl_id, target, config, owner)
     return {"crawl_id": crawl_id, "queued": len(queued), "excluded": excluded}
+
+
+def _can_retry_skipped(crawl: Crawl) -> bool:
+    if _crawl_in_progress(crawl.id) or not crawl.target_url or "_retry_pages" in crawl.config:
+        return False
+    phase = _crawl_progress(crawl)["phase"]
+    return phase in ("limited", "complete") or (
+        bool(crawl.resolved_target) and phase in ("interrupted", "failed")
+    )
+
+
+@app.get("/api/audit/skipped/{crawl_id}")
+def list_skipped_urls(
+    crawl_id: int,
+    pending_offset: int = Query(0, ge=0),
+    skipped_offset: int = Query(0, ge=0),
+    reason: str = "",
+) -> dict[str, Any]:
+    with SessionLocal() as db:
+        crawl = db.get(Crawl, crawl_id)
+        if crawl is None:
+            raise HTTPException(status_code=404, detail="Audit not found")
+        frontier = db.query(CrawlCheckpoint).filter_by(crawl_id=crawl_id)
+        pending = frontier.filter_by(processed=False)
+        pending_urls = pending.with_entities(CrawlCheckpoint.address).order_by(
+            CrawlCheckpoint.depth, CrawlCheckpoint.address,
+        ).offset(pending_offset).limit(100)
+        failures = frontier.filter(CrawlCheckpoint.skip_reason.is_not(None))
+        reasons = failures.with_entities(CrawlCheckpoint.skip_reason).distinct()
+        matching = failures.filter_by(skip_reason=reason) if reason else failures
+        skipped = matching.with_entities(
+            CrawlCheckpoint.address, CrawlCheckpoint.skip_reason, CrawlCheckpoint.skip_details,
+            CrawlCheckpoint.attempted_at, CrawlCheckpoint.retry_pending,
+        ).order_by(
+            CrawlCheckpoint.attempted_at.desc(), CrawlCheckpoint.address,
+        ).offset(skipped_offset).limit(100)
+        return {
+            "skipped": [
+                {
+                    "url": row.address,
+                    "reason": row.skip_reason,
+                    "details": row.skip_details or {},
+                    "attempted_at": row.attempted_at.replace(tzinfo=timezone.utc).isoformat()
+                    if row.attempted_at else None,
+                    "retry_pending": bool(row.retry_pending),
+                }
+                for row in skipped
+            ],
+            "skipped_count": matching.count(),
+            "reasons": sorted(code for (code,) in reasons if code is not None),
+            "pending_count": pending.count(),
+            "pending_urls": [address for (address,) in pending_urls],
+            "active": _crawl_in_progress(crawl_id),
+            "retry_allowed": _can_retry_skipped(crawl),
+        }
+
+
+@app.post("/api/audit/retry/{crawl_id}")
+async def retry_skipped_urls(
+    crawl_id: int, data: dict[str, Any], background_tasks: BackgroundTasks, request: Request,
+) -> dict[str, Any]:
+    owner = _crawl_owner(_require_crawl_authz(request))
+    set_current_owner(owner)
+    urls = data.get("urls")
+    if (
+        not isinstance(urls, list) or not 1 <= len(urls) <= PUBLIC_AUDIT_MAX_PAGES_FREE
+        or not all(isinstance(url, str) and url for url in urls)
+    ):
+        raise HTTPException(status_code=422, detail="Select at least one skipped URL")
+    with SessionLocal() as db:
+        crawl = db.get(Crawl, crawl_id)
+        if crawl is None:
+            raise HTTPException(status_code=404, detail="Audit not found")
+        if not crawl.target_url or not _can_retry_skipped(crawl):
+            raise HTTPException(status_code=409, detail="This audit cannot retry skipped URLs")
+        saved = _saved_crawl_addresses(db, crawl_id)
+        selected = db.query(CrawlCheckpoint).filter(
+            CrawlCheckpoint.crawl_id == crawl_id,
+            CrawlCheckpoint.skip_reason.is_not(None),
+            CrawlCheckpoint.processed.is_(True),
+        )
+        addresses = list(dict.fromkeys(urls))
+        queued = 0
+        # Older SQLite builds have a small bound-parameter limit.
+        for offset in range(0, len(addresses), 500):
+            for row in selected.filter(CrawlCheckpoint.address.in_(addresses[offset:offset + 500])):
+                if _http_origin(row.address) is None or normalize_url(row.address) in saved:
+                    continue
+                row.retry_pending = True
+                queued += 1
+        if not queued:
+            raise HTTPException(status_code=400, detail="No selected URL can be retried")
+        target = crawl.target_url
+        crawl.resolved_target = crawl.resolved_target or target
+        config = {**crawl.config, "_retry_pages": queued}
+        if _crawl_progress(crawl)["phase"] in ("interrupted", "failed"):
+            config["_retry_return_state"] = crawl.run_state
+        crawl.config = config
+        crawl.run_state = "running"
+        db.commit()
+    active_tasks[_task_key(crawl_id)] = {"status": "Starting...", "progress": 0, "phase": "starting"}
+    background_tasks.add_task(_run_crawl_task, crawl_id, target, config, owner)
+    return {"crawl_id": crawl_id, "queued": queued}
 
 
 @app.get("/api/audit/status/{crawl_id}")

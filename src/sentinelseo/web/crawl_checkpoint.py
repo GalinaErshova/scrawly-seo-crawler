@@ -1,6 +1,7 @@
 """SQLite checkpoints for an unfinished crawl, independent of its report rows."""
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -15,6 +16,7 @@ from sentinelseo.crawl.models import (
     UrlRenderDiffRow,
     URLRow,
 )
+from sentinelseo.crawl.outcomes import CrawlSkip
 from sentinelseo.db.models import Crawl, CrawlCheckpoint
 from sentinelseo.db.session import SessionLocal
 
@@ -67,7 +69,7 @@ class CheckpointStore:
         self.crawl_id = crawl_id
         self.save_partial = save_partial
 
-    def restore(self) -> tuple[
+    def restore(self, *, retry_only: bool = False) -> tuple[
         str | None, dict[str, Any] | None, dict[str, int], list[tuple[str, int]], list[PageResult],
     ]:
         with SessionLocal() as db:
@@ -79,8 +81,14 @@ class CheckpointStore:
                 crawl.resolved_target if crawl else None,
                 crawl.checkpoint_ai_access if crawl else None,
                 {row.address: row.depth for row in rows},
-                [(row.address, row.depth) for row in rows if not row.processed],
-                [_decode(row.result) for row in rows if row.result is not None],
+                [
+                    (row.address, row.depth) for row in rows
+                    if (bool(row.retry_pending) if retry_only else not row.processed)
+                ],
+                [
+                    _decode(row.result) for row in rows
+                    if row.result is not None and (not retry_only or row.retry_result)
+                ],
             )
 
     def record(
@@ -90,6 +98,8 @@ class CheckpointStore:
         discovered: list[tuple[str, int]],
         resolved_target: str,
         ai_access: dict[str, Any] | None = None,
+        *,
+        skip: CrawlSkip | None = None,
     ) -> None:
         """Commit the result, its newly accepted links and progress together."""
         with SessionLocal() as db:
@@ -123,12 +133,20 @@ class CheckpointStore:
                 entry = db.get(CrawlCheckpoint, (self.crawl_id, requested))
                 if entry is None:
                     raise ValueError("Processed URL was not in the crawl frontier")
-                if not entry.processed:
+                if not entry.processed or entry.retry_pending:
+                    if not entry.processed:
+                        crawl.processed_count = (crawl.processed_count or 0) + 1
                     entry.processed = True
-                    crawl.processed_count = (crawl.processed_count or 0) + 1
+                    entry.retry_result = True if entry.retry_pending and result is not None else None
+                    entry.retry_pending = None
+                    entry.attempted_at = datetime.now(timezone.utc)
                     if result is not None:
                         entry.result = _encode(result)
-                        crawl.completed_count = (crawl.completed_count or 0) + 1
                         if self.save_partial(db, result[0], result[1]):
+                            crawl.completed_count = (crawl.completed_count or 0) + 1
                             crawl.url_count = (crawl.url_count or 0) + 1
+                        else:
+                            skip = CrawlSkip("excluded_by_settings")
+                    entry.skip_reason = skip.reason if skip is not None else None
+                    entry.skip_details = skip.details if skip is not None else None
             db.commit()

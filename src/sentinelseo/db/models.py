@@ -67,6 +67,11 @@ class CrawlCheckpoint(Base):
     depth: Mapped[int] = mapped_column(Integer)
     processed: Mapped[bool] = mapped_column(Boolean, default=False)
     result: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON)
+    attempted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    skip_reason: Mapped[Optional[str]] = mapped_column(String)
+    skip_details: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON)
+    retry_pending: Mapped[Optional[bool]] = mapped_column(Boolean)
+    retry_result: Mapped[Optional[bool]] = mapped_column(Boolean)
 
 
 class URL(Base):

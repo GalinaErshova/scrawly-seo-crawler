@@ -2,6 +2,8 @@ import asyncio
 import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Pattern, Set
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
@@ -37,15 +39,44 @@ from .models import (
     UrlRenderDiffRow,
     URLRow,
 )
+from .outcomes import CrawlSkip
 from .parser import compute_render_diff, parse_html
 
 CrawlPage = tuple[URLRow, list[UrlRenderDiffRow], list[ImageRef], list[StructuredDataRow]]
 CrawlCheckpoint = Callable[[str | None, CrawlPage | None, list[tuple[str, int]]], None]
+OutcomeCheckpoint = Callable[
+    [str | None, CrawlPage | None, list[tuple[str, int]], CrawlSkip | None], None
+]
+
+
+@dataclass
+class _PageAttempt:
+    # wait_for runs the body in a child task, which shares this attempt
+    # context but cannot publish new ContextVar bindings back to its worker.
+    skip: CrawlSkip | None = None
+    duplicate: bool = False
+    retry_only: bool = False
+
+
+_attempt: ContextVar[_PageAttempt | None] = ContextVar("crawl_page_attempt", default=None)
+
+
+def _skip_page(reason: str, **details: Any) -> None:
+    attempt = _attempt.get()
+    if attempt is not None:
+        attempt.skip = CrawlSkip(reason, details)
 
 
 def is_retryable_status(result: Optional[httpx.Response]) -> bool:
     if result is None:
-        return True
+        attempt = _attempt.get()
+        return not (
+            attempt and (
+                attempt.duplicate or (attempt.skip and attempt.skip.reason in {
+                    "external_redirect", "robots_blocked", "crawl_error",
+                })
+            )
+        )
     return bool(result.status_code == 429 or result.status_code >= 500)
 
 
@@ -252,6 +283,8 @@ class Crawler:
         self.robots_user_agent = robots_user_agent or user_agent
         # Parsed robots.txt per origin ("https://example.com"), fetched once each.
         self._robots: Dict[str, Protego] = {}
+        self._robots_unavailable: dict[str, int | None] = {}
+        self._robots_locks: dict[str, asyncio.Lock] = {}
         self.render_sample = render_sample
         self._rendered_count = 0
         self.include_res = _compile_patterns(include_patterns)
@@ -336,6 +369,8 @@ class Crawler:
         # URLs abandoned for blowing the per-URL time budget (reported, not hidden).
         self.timed_out_urls: List[str] = []
         self._skip_page_requests: set[str] | None = None
+        self._retry_only = False
+        self._retry_addresses: set[str] = set()
 
         self.mobile_ua = "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/W.X.Y.Z Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"  # noqa: E501
         self.mobile_viewport = {"width": 412, "height": 915}
@@ -418,7 +453,7 @@ class Crawler:
         with it; otherwise the crawl would treat every page as external and stop
         after one. Returns the URL robots/sitemaps should be read from."""
         try:
-            resp = await self.fetch_raw(client, start_url)
+            resp = await self.fetch_raw(client, start_url, resolve_seed=True)
         except Exception:  # noqa: BLE001 (unreachable: let the normal crawl report it)
             return start_url
         if resp is None:
@@ -433,29 +468,92 @@ class Crawler:
 
     @property
     def _enforce_robots(self) -> bool:
-        return self.respect_robots and self.robots_mode == "respect"
+        return self._retry_only or (self.respect_robots and self.robots_mode == "respect")
 
     async def _robots_for(self, client: httpx.AsyncClient, url: str) -> Protego:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         rp = self._robots.get(origin)
-        if rp is None:
+        if rp is not None:
+            return rp
+        lock = self._robots_locks.setdefault(origin, asyncio.Lock())
+        async with lock:
+            rp = self._robots.get(origin)
+            if rp is not None:
+                return rp
             try:
-                resp = await self.fetch_raw(client, f"{origin}/robots.txt")
-            except Exception:  # noqa: BLE001 (an unreachable robots.txt = no rules)
+                robots_url = f"{origin}/robots.txt"
+                if self._retry_only:
+                    resp = await self._fetch_retry_robots(client, robots_url)
+                else:
+                    resp = await self.fetch_raw(client, robots_url)
+            except Exception:
                 resp = None
-            rp = Protego.parse(resp.text if resp is not None and resp.status_code == 200 else "")
+            status = resp.status_code if resp is not None else None
+            if self._retry_only and status not in (200, 404, 410):
+                self._robots_unavailable[origin] = status
+            rp = Protego.parse(resp.text if resp is not None and status == 200 else "")
             self._robots[origin] = rp
-        return rp
+            return rp
 
-    async def _robots_allows(self, client: httpx.AsyncClient, url: str) -> bool:
-        """False when robots.txt disallows `url` and robots are being respected.
-        Blocked URLs are counted (and reported), not crawled."""
+    async def _fetch_retry_robots(
+        self, client: httpx.AsyncClient, robots_url: str,
+    ) -> httpx.Response | None:
+        """Follow up to five same-host rules redirects, allowing an HTTPS upgrade.
+
+        Non-text destinations, exposed credentials, port changes, loops, and
+        discovered or saved page destinations leave the rules unavailable.
+        """
+        current = httpx.URL(robots_url)
+        address = normalize_url(str(current))
+        if (current.userinfo or address in self._retry_addresses
+                or address in (self._skip_page_requests or ())):
+            return None
+
+        seen = {current}
+        max_hops = min(5, max(0, self.max_redirects))
+        for hop in range(max_hops + 1):
+            response = await self.fetch_raw(client, str(current), follow_redirects=False)
+            if response is None or response.next_request is None or hop == max_hops:
+                return response
+            target = response.next_request.url
+            address = normalize_url(str(target))
+            if (
+                target in seen
+                or target.scheme not in ("http", "https")
+                or (current.scheme == "https" and target.scheme != "https")
+                or target.userinfo
+                or target.host != current.host
+                or target.port != current.port
+                or not target.path.lower().endswith(".txt")
+                or address in self.visited
+                or address in self._retry_addresses
+                or address in (self._skip_page_requests or ())
+            ):
+                return response
+            seen.add(target)
+            current = target
+        return None
+
+    async def _robots_allows(
+        self, client: httpx.AsyncClient, url: str, *, redirect: dict[str, Any] | None = None,
+    ) -> bool:
+        """Check robots for the requested address and every redirect target."""
         if not self._enforce_robots:
             return True
         rp = await self._robots_for(client, url)
-        if rp.can_fetch(url, self.robots_user_agent):
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        details = dict(redirect or {})
+        if self._retry_only and origin in self._robots_unavailable:
+            # An unsuccessful robots lookup must not lift a known prohibition.
+            details["error"] = "RobotsUnavailable"
+            if (status := self._robots_unavailable[origin]) is not None:
+                details["robots_status_code"] = status
+        elif rp.can_fetch(url, self.robots_user_agent):
             return True
+
+        _skip_page("robots_blocked", **details)
         self.telemetry["robots_blocked"] = int(self.telemetry.get("robots_blocked", 0)) + 1
         return False
 
@@ -589,37 +687,74 @@ class Crawler:
     )
     async def fetch_raw(
         self, client: httpx.AsyncClient, url: str, ua: Optional[str] = None,
-        *, guard_page_redirects: bool = False,
+        *, guard_page_redirects: bool = False, resolve_seed: bool = False,
+        follow_redirects: bool = True,
     ) -> Optional[httpx.Response]:
         try:
             h = dict(self.custom_headers)  # SF Config > HTTP Header (Accept-Language, etc.)
             if ua:
                 h["User-Agent"] = ua
-            if guard_page_redirects:
-                # HTTPX prepares each redirect request (including cookie and
-                # header scoping). Inspect its destination before sending it.
-                next_request = client.build_request(
-                    "GET", url, headers=h, timeout=self.response_timeout_s,
-                )
-                origin = (next_request.url.scheme, next_request.url.netloc)
-                history: list[httpx.Response] = []
-                for _ in range(self.max_redirects + 1):
-                    if (normalize_url(str(next_request.url)) in (self._skip_page_requests or ())
-                            or (next_request.url.scheme, next_request.url.netloc) != origin):
-                        return None
-                    response = await client.send(next_request, follow_redirects=False)
-                    if response.next_request is None:
-                        response.history = history
-                        return response
-                    history.append(response)
-                    next_request = response.next_request
-                return None
+            if guard_page_redirects or resolve_seed:
+                return await self._fetch_page_redirects(client, url, h, resolve_seed)
             response = await client.get(
-                url, timeout=self.response_timeout_s, follow_redirects=True, headers=h
+                url, timeout=self.response_timeout_s, follow_redirects=follow_redirects, headers=h
             )
             return response
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            if guard_page_redirects:
+                reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "connection_error"
+                _skip_page(reason, error=type(exc).__name__)
             return None
+
+    async def _fetch_page_redirects(
+        self, client: httpx.AsyncClient, url: str, headers: dict[str, str], resolve_seed: bool,
+    ) -> httpx.Response | None:
+        # HTTPX prepares redirect requests, including cookie and header scoping.
+        request = client.build_request("GET", url, headers=headers, timeout=self.response_timeout_s)
+        origin = (request.url.scheme, request.url.netloc)
+        attempt = _attempt.get()
+        history: list[httpx.Response] = []
+        for _ in range(self.max_redirects + 1):
+            target = normalize_url(str(request.url))
+            if target in (self._skip_page_requests or ()):
+                if attempt:
+                    attempt.duplicate = True
+                    attempt.skip = None
+                return None
+            if history:
+                jump = {"location": target, "status_code": history[-1].status_code}
+                if request.url.scheme not in ("http", "https") or (
+                    not resolve_seed and not self._redirect_in_scope(target, origin, attempt)
+                ):
+                    self.telemetry["redirected_offsite"] = (
+                        int(self.telemetry.get("redirected_offsite", 0)) + 1
+                    )
+                    _skip_page("external_redirect", **jump)
+                    return None
+                if not await self._robots_allows(client, target, redirect=jump):
+                    return None
+
+            response = await client.send(request, follow_redirects=False)
+            if response.next_request is None:
+                response.history = history
+                return response
+            history.append(response)
+            request = response.next_request
+        _skip_page(
+            "crawl_error", error="TooManyRedirects", status_code=history[-1].status_code,
+            location=str(request.url),
+        )
+        return None
+
+    def _redirect_in_scope(
+        self, target: str, origin: tuple[str, bytes], attempt: _PageAttempt | None,
+    ) -> bool:
+        if attempt is not None and not self.list_mode:
+            return self._in_site_scope(target)
+        if attempt is not None and not attempt.retry_only:
+            return True
+        dest = httpx.URL(target)
+        return (dest.scheme, dest.netloc) == origin
 
     async def fetch_head(
         self, client: httpx.AsyncClient, url: str
@@ -703,9 +838,13 @@ class Crawler:
             r.ref_count = len(ref_pages.get(r.url, set()))
         self.resources = unique
 
-    async def fetch_rendered(self, page: Page, url: str) -> Optional[str]:
+    async def fetch_rendered(
+        self, page: Page, url: str, *, retry_document: httpx.Response | None = None,
+    ) -> Optional[str]:
         try:
-            if self._skip_page_requests is not None:
+            if retry_document is not None:
+                await self._route_retry_document(page, url, retry_document)
+            elif self._skip_page_requests is not None:
                 root = urlsplit(url)
 
                 async def guard_navigation(route: Route) -> None:
@@ -730,6 +869,48 @@ class Crawler:
             return str(content) if content else None
         except Exception:
             return None
+
+    async def _route_retry_document(
+        self, page: Page, url: str, document: httpx.Response,
+    ) -> None:
+        """Render the already downloaded document and avoid additional page requests."""
+        rendered = False
+        headers = {
+            key: value for key, value in document.headers.items()
+            if key not in {"content-encoding", "content-length", "transfer-encoding"}
+        }
+
+        async def route_request(route: Route) -> None:
+            nonlocal rendered
+            request = route.request
+            target = normalize_url(request.url)
+            path = urlsplit(request.url)
+            robots = self._robots.get(f"{path.scheme}://{path.netloc}")
+            if (request.method != "GET" or target in (self._skip_page_requests or ())
+                    or (robots and not robots.can_fetch(request.url, self.robots_user_agent))):
+                await route.abort()
+                return
+            if request.is_navigation_request():
+                if rendered or target != normalize_url(url) or request.frame != page.main_frame:
+                    await route.abort()
+                    return
+                rendered = True
+                await route.fulfill(status=document.status_code, headers=headers, body=document.content)
+                return
+
+            # Never give the browser a resource redirect it could follow outside
+            # this guard. This also covers a script or image redirecting to a page.
+            try:
+                response = await route.fetch(max_redirects=0, timeout=6000)
+            except Exception:
+                await route.abort()
+                return
+            if 300 <= response.status < 400:
+                await route.abort()
+            else:
+                await route.fulfill(response=response)
+
+        await page.context.route("**/*", route_request)
 
     async def _flatten_dom(self, page: Page) -> None:
         """Inline shadow-root and same-origin iframe content into the light DOM
@@ -801,14 +982,15 @@ class Crawler:
         async def _probe_one(bot_name: str, ua: str) -> tuple[str, dict[str, Any]]:
             allowed = rp.can_fetch(start_url, bot_name)
             status = 0
-            try:
-                r = await client.get(
-                    start_url, headers={"User-Agent": ua},
-                    timeout=6.0, follow_redirects=True,
-                )
-                status = r.status_code
-            except Exception:
-                status = 0
+            if allowed or not self._enforce_robots:
+                try:
+                    r = await client.get(
+                        start_url, headers={"User-Agent": ua},
+                        timeout=6.0, follow_redirects=False,
+                    )
+                    status = r.status_code
+                except Exception:
+                    status = 0
             return bot_name, {
                 "robots_allowed": allowed, "live_ok": status == 200, "status": status,
             }
@@ -894,20 +1076,16 @@ class Crawler:
         async with self.semaphore:
             await self._throttle()
             start_t = time.time()
-            try:
-                if self._skip_page_requests is not None:
-                    response = await self.fetch_raw(http_client, url, guard_page_redirects=True)
-                else:
-                    response = await self.fetch_raw(http_client, url)
-            except Exception:
-                return None, [], [], [], "", None, None, None
+            if self._skip_page_requests is not None or _attempt.get() is not None:
+                response = await self.fetch_raw(http_client, url, guard_page_redirects=True)
+            else:
+                response = await self.fetch_raw(http_client, url)
 
             if response is None:
                 return None, [], [], [], "", None, None, None
 
             ttfb_ms = (time.time() - start_t) * 1000.0
 
-            raw_html = response.text
             status_code = response.status_code
             headers = dict(response.headers)
             content_type = headers.get("content-type")
@@ -917,14 +1095,22 @@ class Crawler:
 
             # Max page size (SF Limits): don't parse a body over the cap.
             if self.max_page_size_kb and len(response.content) > self.max_page_size_kb * 1024:
+                _skip_page(
+                    "size_limit", status_code=status_code, size_bytes=len(response.content),
+                    limit_bytes=self.max_page_size_kb * 1024,
+                )
                 return None, [], [], [], "", None, None, None
             # Assume-HTML (SF Advanced): a URL with no Content-Type is treated as
             # HTML and crawled; with the option off we skip parsing such responses.
             if not content_type and not self.assume_html:
+                _skip_page("unsupported_content_type", status_code=status_code, content_type="")
                 return None, [], [], [], "", None, None, None
             # A link to an image, archive, video or other file is not a page;
             # auditing it as one would flag a "missing title", headings, etc.
             if not is_pdf(content_type, final_url) and not is_page_like(content_type):
+                _skip_page(
+                    "unsupported_content_type", status_code=status_code, content_type=content_type,
+                )
                 return None, [], [], [], "", None, None, None
             # An internal link that redirects to another site isn't this site's
             # page; don't audit the other site as if it were.
@@ -932,6 +1118,10 @@ class Crawler:
                     and not self._in_site_scope(normalize_url(final_url))):
                 self.telemetry["redirected_offsite"] = (
                     int(self.telemetry.get("redirected_offsite", 0)) + 1)
+                _skip_page(
+                    "external_redirect", status_code=response.history[-1].status_code,
+                    location=final_url,
+                )
                 return None, [], [], [], "", None, None, None
 
             # PDFs are real indexable documents but the HTML parser would only
@@ -950,6 +1140,7 @@ class Crawler:
                     pdf_row.redirect_chain = [str(r.url) for r in response.history]
                 return pdf_row, [], [], [], "", None, None, None
 
+            raw_html = response.text
             raw_row, images, sds = parse_html(
                 final_url, raw_html, status=status_code, headers=headers,
                 content_include=self.content_include,
@@ -1008,6 +1199,7 @@ class Crawler:
                 desk_ctx = await browser.new_context(
                     user_agent=self.user_agent,
                     viewport={"width": self.window_width, "height": self.window_height},
+                    service_workers="block" if self._retry_only else "allow",
                 )
                 try:
                     await desk_ctx.add_init_script("""
@@ -1031,7 +1223,9 @@ class Crawler:
                         page.on("console", lambda m: js_errors.append(f"[{m.type}] {m.text}")
                                 if m.type in ("error", "warning") else None)
                     ren_start_t = time.time()
-                    rendered_html = await self.fetch_rendered(page, final_url)
+                    rendered_html = await self.fetch_rendered(
+                        page, final_url, retry_document=response if self._retry_only else None,
+                    )
 
                     if rendered_html:
                         raw_row.render_ms = (time.time() - ren_start_t) * 1000.0
@@ -1068,7 +1262,8 @@ class Crawler:
                     user_agent=self.mobile_ua,
                     viewport=self.mobile_viewport,
                     is_mobile=True,
-                    has_touch=True
+                    has_touch=True,
+                    service_workers="block" if self._retry_only else "allow",
                 )
                 try:
                     mob_page = await mob_ctx.new_page()
@@ -1079,7 +1274,9 @@ class Crawler:
 
                     mob_page.on("requestfailed", on_request_failed)
 
-                    mob_html = await self.fetch_rendered(mob_page, final_url)
+                    mob_html = await self.fetch_rendered(
+                        mob_page, final_url, retry_document=response if self._retry_only else None,
+                    )
 
                     if mob_html:
                         # evaluate mobile JS: tap targets, font sizes, interstitials
@@ -1151,6 +1348,8 @@ class Crawler:
         start_url: str,
         *,
         checkpoint: CrawlCheckpoint | None = None,
+        outcome_checkpoint: OutcomeCheckpoint | None = None,
+        retry_only: bool = False,
         pending: list[tuple[str, int]] | None = None,
         completed: list[CrawlPage] | None = None,
         visited: set[str] | None = None,
@@ -1166,8 +1365,23 @@ class Crawler:
         closes one requested URL and adds its discoveries. Pending and in-flight
         URLs remain in the durable frontier until that transaction commits.
         """
+        def publish_checkpoint(
+            url: str | None, page: CrawlPage | None, discoveries: list[tuple[str, int]],
+            skip: CrawlSkip | None = None,
+        ) -> None:
+            if outcome_checkpoint:
+                outcome_checkpoint(url, page, discoveries, skip)
+            elif checkpoint:
+                checkpoint(url, page, discoveries)
+
         restored = completed or []
-        self._skip_page_requests = None if skip_addresses is None else set(skip_addresses)
+        self._retry_only = retry_only
+        self._retry_addresses = (
+            {normalize_url(url) for url, _ in (pending or ())} if retry_only else set()
+        )
+        self._skip_page_requests = (
+            set(skip_addresses or ()) if retry_only or skip_addresses is not None else None
+        )
         all_urls = [page[0] for page in restored]
         all_diffs = [diff for page in restored for diff in page[1]]
         all_images = [image for page in restored for image in page[2]]
@@ -1232,32 +1446,30 @@ class Crawler:
                 headers=headers, verify=False, max_redirects=self.max_redirects
             ) as client:
                 if pending is None:
-                    await self.probe_ai_access(client, start_url)
-
-                    # If the typed address redirects to a different host, discover
-                    # links under that host but keep the original request in the queue.
-                    if not self.list_mode:
-                        start_url = await self._resolve_seed(client, start_url)
-
-                    if self.robots_mode != "ignore":
+                    if not self.list_mode and self.robots_mode != "ignore":
                         rp = await self._robots_for(client, start_url)
                         seed_blocked = not rp.can_fetch(start_url, self.robots_user_agent)
                         self.telemetry["robots_seed_blocked"] = seed_blocked
                         if self._enforce_robots and seed_blocked:
-                            if checkpoint:
-                                checkpoint(None, None, [])
+                            publish_checkpoint(None, None, seeds)
+                            if seeds:
+                                publish_checkpoint(start_url, None, [], CrawlSkip("robots_blocked"))
                             return [], [], [], []
+
+                    # Follow the typed address to its canonical site, keeping the
+                    # original address in the frontier.
+                    if not self.list_mode:
+                        start_url = await self._resolve_seed(client, start_url)
+                    await self.probe_ai_access(client, start_url)
 
                     if (self.discover_sitemap or self.sitemap_only) and not self.list_mode:
                         for su in await self._discover_sitemap_urls(client, start_url):
                             if (su not in self.visited and self._in_site_scope(su) and self._in_scope(su)
-                                    and self._url_allowed(su, 1)
-                                    and await self._robots_allows(client, su)):
+                                    and self._url_allowed(su, 1)):
                                 self.visited.add(su)
                                 self._count_enqueue(su, 1)
                                 seeds.append((su, 1))
-                    if checkpoint:
-                        checkpoint(None, None, seeds)
+                    publish_checkpoint(None, None, seeds)
                 else:
                     seeds = pending
                 for seed in seeds:
@@ -1279,6 +1491,8 @@ class Crawler:
                 )
 
                 stored = {normalize_url(row.address) for row in all_urls} | (skip_addresses or set())
+                if self._skip_page_requests is not None:
+                    self._skip_page_requests = stored
                 self.visited.update(stored)
                 publish_lock = asyncio.Condition()
                 outstanding = 0
@@ -1311,20 +1525,30 @@ class Crawler:
                                 outstanding += 1
                                 reserved = True
                             result = None
+                            skip = None
                             # A restored final address may itself be queued behind a
                             # redirect alias. Its stored page still counts only once.
-                            if (normalize_url(url) not in stored
-                                    and (pending is None or await self._robots_allows(client, url))):
+                            if normalize_url(url) not in stored:
+                                attempt = _PageAttempt(retry_only=retry_only)
+                                token = _attempt.set(attempt)
                                 try:
-                                    result = await asyncio.wait_for(
-                                        self.crawl_url(url, depth, client, browser),
-                                        timeout=url_budget_s,
-                                    )
+                                    if await self._robots_allows(client, url):
+                                        result = await asyncio.wait_for(
+                                            self.crawl_url(url, depth, client, browser),
+                                            timeout=url_budget_s,
+                                        )
                                 except asyncio.TimeoutError:
-                                    self.timed_out_urls.append(url)
-                                    self.telemetry["timed_out"] = len(self.timed_out_urls)
-                                except Exception:
-                                    pass  # Keep existing per-page error isolation.
+                                    _skip_page("timeout", timeout_seconds=url_budget_s)
+                                except Exception as exc:
+                                    # Isolate parsing/fetch failures without losing their outcome.
+                                    _skip_page("crawl_error", error=type(exc).__name__)
+                                finally:
+                                    _attempt.reset(token)
+                                if (result is None or result[0] is None) and not attempt.duplicate:
+                                    skip = attempt.skip or CrawlSkip("crawl_error")
+                                    if skip.reason == "timeout":
+                                        self.timed_out_urls.append(url)
+                                        self.telemetry["timed_out"] = len(self.timed_out_urls)
 
                             # Keep cap, deduplication and frontier publication in
                             # the same order as durable writes. In-flight results
@@ -1341,12 +1565,11 @@ class Crawler:
                                         row.agentic_context = ag_ctx
                                         row.html_render = ren
                                         page = (row, diffs, imgs, sds)
-                                        discoveries = await self._discover_links(client, row, depth)
+                                        discoveries = self._discover_links(row, depth)
 
                                 # Publish new queue entries only after their discovery
                                 # and the completed page have committed together.
-                                if checkpoint:
-                                    checkpoint(url, page, discoveries)
+                                publish_checkpoint(url, page, discoveries, skip)
                                 for discovery in discoveries:
                                     queue.put_nowait(discovery)
                                 if page:
@@ -1384,7 +1607,7 @@ class Crawler:
                 # External links gate (Pattern A): skip the whole HEAD sweep when off.
                 ext_urls = (
                     list({link for r in all_urls for link in r.external_links})[:200]
-                    if self.crawl_external else []
+                    if self.crawl_external and not retry_only else []
                 )
                 sem = asyncio.Semaphore(20)
 
@@ -1405,7 +1628,9 @@ class Crawler:
 
                 # Resource sweep (SF Pattern A): HEAD every unique CSS/JS/media a
                 # page pulls in, for status/type/size. Gated by crawl_css/js/media.
-                await self._sweep_resources(client, all_urls)
+                if not retry_only:
+                    await self._sweep_resources(client, all_urls)
+
 
         finally:
             if browser:
@@ -1415,12 +1640,10 @@ class Crawler:
 
         return all_urls, all_diffs, all_images, all_sds
 
-    async def _discover_links(
-        self, client: httpx.AsyncClient, row: URLRow, depth: int,
-    ) -> list[tuple[str, int]]:
+    def _discover_links(self, row: URLRow, depth: int) -> list[tuple[str, int]]:
         """Reserve unique, in-scope links for the current page's checkpoint."""
         next_depth = depth + 1
-        if self.sitemap_only or self.list_mode or next_depth > self.max_depth:
+        if self._retry_only or self.sitemap_only or self.list_mode or next_depth > self.max_depth:
             return []
         links = list(row.internal_links)
         # CDNs and subdomains are external to the parser but may be in crawl scope.
@@ -1441,11 +1664,7 @@ class Crawler:
             if (url in self.visited or not self._in_site_scope(url) or not self._in_scope(url)
                     or not self._url_allowed(url, next_depth)):
                 continue
-            if not await self._robots_allows(client, url):
-                continue
-            # Robots lookup can yield to another worker that discovers the same URL.
-            if url not in self.visited and self._url_allowed(url, next_depth):
-                self.visited.add(url)
-                self._count_enqueue(url, next_depth)
-                discoveries.append((url, next_depth))
+            self.visited.add(url)
+            self._count_enqueue(url, next_depth)
+            discoveries.append((url, next_depth))
         return discoveries

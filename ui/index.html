@@ -22,6 +22,7 @@
     <link rel="stylesheet" href="/styles/tokens.css">
     <link rel="stylesheet" href="/style.css">
     <link rel="stylesheet" href="/components/table.css">
+    <link rel="stylesheet" href="/components/skipped-urls.css">
     <link rel="stylesheet" href="/components/data-grid.css">
     <link rel="stylesheet" href="/components/wizard.css">
     <link rel="stylesheet" href="/components/drawer.css">
@@ -93,6 +94,7 @@
           <div class="pn-tabs">
             <div class="tab active" data-target="view-dashboard">Dashboard</div>
             <div class="tab" data-target="view-explorer">Site Explorer</div>
+            <div class="tab" data-target="view-skipped-urls" id="skipped-urls-tab" aria-controls="view-skipped-urls">Skipped URLs</div>
             <div class="tab" data-target="view-resources">Resources</div>
             <div class="tab" data-target="view-serp">Titles</div>
             <div class="tab" data-target="view-issues">Issues &amp; Audits</div>
@@ -239,6 +241,10 @@
 
           <section id="view-batch-descriptions" class="view-section">
             <div class="bmd-workspace" id="batch-descriptions-container"></div>
+          </section>
+
+          <section id="view-skipped-urls" class="view-section" role="tabpanel" aria-labelledby="skipped-urls-tab">
+            <div id="skipped-urls-container"></div>
           </section>
 
           <!-- ISSUES HUB -->

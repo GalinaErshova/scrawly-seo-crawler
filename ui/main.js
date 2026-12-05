@@ -16,6 +16,7 @@ import { SiteGraph } from './components/site-graph.js';
 import { PublicAudit } from './components/public-audit.js';
 import { ResourcesView } from './components/resources-view.js';
 import { SerpView } from './components/serp-view.js';
+import { SkippedUrlsView } from './components/skipped-urls.js';
 import { mountBatchDescriptions } from './components/batch-descriptions.js';
 import { AgenticView } from './components/agentic-view.js';
 import { IntegrationsPanel } from './components/integrations-panel.js';
@@ -135,7 +136,7 @@ function isWordPressClient(c) {
 // only makes sense here. Chrome views (home, settings, config, public, wizards)
 // hide the top bar entirely.
 const PROJECT_VIEWS = new Set([
-  'view-dashboard', 'view-explorer', 'view-resources', 'view-serp',
+  'view-dashboard', 'view-explorer', 'view-skipped-urls', 'view-resources', 'view-serp',
   'view-issues', 'view-agentic', 'view-visuals', 'view-compare', 'view-reports',
 ]);
 
@@ -167,6 +168,9 @@ function switchProjectView(targetId) {
   }
   if (targetId === 'view-agentic') {
     agenticView.load(currentCrawlId);
+  }
+  if (targetId === 'view-skipped-urls' && currentCrawlId != null) {
+    skippedUrlsView.load(currentCrawlId);
   }
   if (targetId === 'view-reports') {
     loadReports(currentCrawlId);
@@ -366,6 +370,24 @@ const configPanel = new ConfigPanel(document.getElementById('config-container'),
 // Resources view — CSS/JS/media sub-resources + their status (loaded on tab open).
 const resourcesView = new ResourcesView(document.getElementById('resources-container'), API_BASE);
 
+const skippedUrlsView = new SkippedUrlsView(document.getElementById('skipped-urls-container'), {
+  getData: (crawlId, pendingOffset, skippedOffset, reason) => {
+    const query = new URLSearchParams({ pending_offset: pendingOffset, skipped_offset: skippedOffset });
+    if (reason) query.set('reason', reason);
+    return fetchJson(`/audit/skipped/${crawlId}?${query}`);
+  },
+  retry: async (crawlId, urls) => {
+    try {
+      await scheduleCrawlContinuation(crawlId, 'retry', { urls });
+      return true;
+    } catch (error) {
+      const message = error instanceof TypeError ? '' : error.message;
+      toast.show(message || translate('Could not retry the selected URLs.'), 'error');
+      return false;
+    }
+  },
+});
+
 // SERP mode — pixel-width measurement of the crawl's titles/descriptions.
 const serpView = new SerpView(document.getElementById('serp-container'), API_BASE);
 mountBatchDescriptions(document.getElementById('batch-descriptions-container'), API_BASE);
@@ -448,11 +470,18 @@ function refreshCrawlLists() {
 
 const resumingCrawls = new Set();
 async function scheduleCrawlContinuation(crawlId, action, payload) {
-  if (resumingCrawls.has(crawlId)) throw new Error(translate('This audit cannot resume right now.'));
+  const unavailable = action === 'retry'
+    ? 'This audit cannot retry skipped URLs' : 'This audit cannot resume right now.';
+  const failure = {
+    retry: 'Could not retry the selected URLs.',
+    extend: 'Could not continue the audit.',
+    resume: 'Could not resume the audit.',
+  }[action];
+  if (resumingCrawls.has(crawlId)) throw new Error(translate(unavailable));
   resumingCrawls.add(crawlId);
   try {
     const authz = await authorizeCrawl();
-    if (authz.allowed === false) throw new Error(authz.message || translate('This audit cannot resume right now.'));
+    if (authz.allowed === false) throw new Error(authz.message || translate(unavailable));
     const headers = authz.token ? { 'X-Scrawly-Authz': authz.token } : {};
     const options = { method: 'POST', headers };
     if (payload) {
@@ -463,7 +492,7 @@ async function scheduleCrawlContinuation(crawlId, action, payload) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.crawl_id !== crawlId) {
       const detail = typeof data.detail === 'string' ? data.detail : data.detail?.message;
-      throw new Error(translate(detail || (payload ? 'Could not continue the audit.' : 'Could not resume the audit.')));
+      throw new Error(translate(detail || failure));
     }
     crawlConsole.start(crawlId, (id) => {
       onCrawlFinished();
@@ -696,6 +725,9 @@ async function loadCrawlData(crawlId) {
   explorer.setRows([]);
   document.getElementById('explorer-crawl-status').hidden = true;
   refreshSavedPageStatus(crawlId, seq);
+  if (document.getElementById('view-skipped-urls').classList.contains('active')) {
+    skippedUrlsView.load(crawlId);
+  }
   const known = crawlsById[crawlId];
   document.getElementById('active-project-name').textContent =
     translate('Loading {name}...', { name: known?.client_name || translate('audit') });
