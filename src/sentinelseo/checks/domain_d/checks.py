@@ -1,8 +1,31 @@
 import re
 from typing import Optional
 
-from sentinelseo.checks._util import pixel_width
 from sentinelseo.checks.registry import CheckSpec, CrawlContext, Finding, register
+
+
+def _is_html_page(ctx: CrawlContext) -> bool:
+    media_type = (getattr(ctx.url_row, "content_type", None) or "").split(";", 1)[0].strip().lower()
+    return media_type in ("", "text/html", "application/xhtml+xml")
+
+
+def _check_text_bound(
+    ctx: CrawlContext, check_id: str, text: Optional[str], tag: str, side: str
+) -> Optional[Finding]:
+    if not _is_html_page(ctx):
+        return None
+    chars = len((text or "").strip())
+    minimum = ctx.tag_lengths[f"{tag}_min_chars"]
+    maximum = ctx.tag_lengths[f"{tag}_max_chars"]
+    outside = (0 < chars < minimum) if side == "min" else (0 < maximum < chars)
+    if not outside:
+        return None
+    return Finding(
+        check_id=check_id, severity="Info", tier="REVIEW", affected_urls=[ctx.url],
+        wp_object_map={}, evidence={"chars": chars, "min_chars": minimum, "max_chars": maximum},
+        why_it_matters="This text is outside the editorial range selected for the audit.",
+        recommended_fix="Review whether the text clearly describes this page.",
+    )
 
 
 def _headings_in_doc_order(ctx: CrawlContext) -> list[tuple[int, str]]:
@@ -58,59 +81,35 @@ def check_D02(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D03",
         domain="Titles, meta and headings",
-        title="Title too long (>~60 chars / ~575px)",
-        description="Detects: Title too long (>~60 chars / ~575px)",
-        why_it_matters="Truncated in SERP",
-        default_severity="Low",
-        fix_tier="AUTO",
+        title="Title above the configured character limit",
+        description="Title above the configured character limit",
+        why_it_matters="This text is outside the editorial range selected for the audit.",
+        default_severity="Info",
+        fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D03(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.title:
-        px = pixel_width(ctx.title)
-        if px > 561:
-            return Finding(
-                check_id="D03",
-                severity="Low",
-                tier="AUTO",
-                affected_urls=[ctx.url],
-                wp_object_map={},
-                evidence={"pixels": px, "title": ctx.title},
-                why_it_matters="Truncated in SERP",
-                recommended_fix="Shorten to avoid truncation."
-            )
-    return None
+    return _check_text_bound(ctx, "D03", ctx.title, "title", "max")
+
 
 @register(
     CheckSpec(
         check_id="D04",
         domain="Titles, meta and headings",
-        title="Title too short (<~30 chars)",
-        description="Detects: Title too short (<~30 chars)",
-        why_it_matters="Under-optimized",
-        default_severity="Low",
-        fix_tier="AUTO",
+        title="Title below the configured character limit",
+        description="Title below the configured character limit",
+        why_it_matters="This text is outside the editorial range selected for the audit.",
+        default_severity="Info",
+        fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D04(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.title:
-        px = pixel_width(ctx.title)
-        if px < 200:
-            return Finding(
-                check_id="D04",
-                severity="Low",
-                tier="AUTO",
-                affected_urls=[ctx.url],
-                wp_object_map={},
-                evidence={"pixels": px},
-                why_it_matters="Under-optimized",
-                recommended_fix="Expand the title to use available space."
-            )
-    return None
+    return _check_text_bound(ctx, "D04", ctx.title, "title", "min")
+
 
 @register(
     CheckSpec(
@@ -144,10 +143,10 @@ def check_D05(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D06",
         domain="Titles, meta and headings",
-        title="Title same as H1 (exact) on all pages",
-        description="Detects: Title same as H1 (exact) on all pages",
-        why_it_matters="Missed keyword coverage",
-        default_severity="Low",
+        title="Title matches H1 across comparable pages",
+        description="Title matches H1 across comparable pages",
+        why_it_matters="Matching titles and H1s can be appropriate for the page.",
+        default_severity="Info",
         fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
@@ -161,8 +160,8 @@ def check_D06(ctx: CrawlContext) -> Optional[Finding]:
         check_id="D07",
         domain="Titles, meta and headings",
         title="Missing meta description",
-        description="Detects: Missing meta description",
-        why_it_matters="Google auto-generates; lost CTR control",
+        description="Missing meta description",
+        why_it_matters="A description can help the search engine choose a relevant snippet.",
         default_severity="Medium",
         fix_tier="AUTO",
         data_source="C",
@@ -170,21 +169,16 @@ def check_D06(ctx: CrawlContext) -> Optional[Finding]:
     )
 )
 def check_D07(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.url_row and ctx.url_row.status == 200 and ctx.url_row.indexable and ctx.url_row.meta_desc is None:
+    row = ctx.url_row
+    if row and row.status == 200 and row.indexable and _is_html_page(ctx) and not (row.meta_desc or "").strip():
         return Finding(
-            check_id="D07",
-            severity="Medium",
-            tier="AUTO",
-            affected_urls=[ctx.url],
-            wp_object_map={},
-            evidence={},
-            why_it_matters="Google auto-generates; lost CTR control",
-            recommended_fix="Add a detailed description (about 120 to 320 characters) "
-                            "that summarizes the page and names its key products, "
-                            "services and topics, so search engines and AI assistants "
-                            "understand it."
+            check_id="D07", severity="Medium", tier="AUTO", affected_urls=[ctx.url],
+            wp_object_map={}, evidence={},
+            why_it_matters="A description can help the search engine choose a relevant snippet.",
+            recommended_fix="Add a concise summary specific to this page.",
         )
     return None
+
 
 @register(
     CheckSpec(
@@ -206,56 +200,35 @@ def check_D08(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D09",
         domain="Titles, meta and headings",
-        title="Meta description too thin for AI",
-        description="Detects: meta description present but too short to give AI or "
-                    "searchers useful context",
-        why_it_matters="Little context for AI assistants and searchers",
-        default_severity="Low",
-        fix_tier="AUTO",
+        title="Meta description below the configured character limit",
+        description="Meta description below the configured character limit",
+        why_it_matters="This text is outside the editorial range selected for the audit.",
+        default_severity="Info",
+        fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D09(ctx: CrawlContext) -> Optional[Finding]:
-    # A detailed description is the first thing AI assistants read about a page, so
-    # flag ones that are present but too thin to give real context. Length is no
-    # longer penalised: a long, well-summarised description is good, so there is no
-    # upper limit here (about 120 characters is a healthy floor).
-    if ctx.url_row and ctx.url_row.meta_desc:
-        chars = len(ctx.url_row.meta_desc.strip())
-        if 0 < chars < 120:
-            return Finding(
-                check_id="D09",
-                severity="Low",
-                tier="AUTO",
-                affected_urls=[ctx.url],
-                wp_object_map={},
-                evidence={"chars": chars},
-                why_it_matters="Little context for AI assistants and searchers",
-                recommended_fix="Expand it into a detailed summary that names the key "
-                                "products, services and topics on the page, so AI and "
-                                "searchers understand it."
-            )
-    return None
+    return _check_text_bound(ctx, "D09", ctx.url_row.meta_desc if ctx.url_row else None, "description", "min")
+
 
 @register(
     CheckSpec(
         check_id="D10",
         domain="Titles, meta and headings",
-        title="Meta description too short",
-        description="Detects: (folded into D09 — meta description too thin for AI)",
-        why_it_matters="Under-used real estate",
-        default_severity="Low",
-        fix_tier="AUTO",
+        title="Meta description above the configured character limit",
+        description="Meta description above the configured character limit",
+        why_it_matters="This text is outside the editorial range selected for the audit.",
+        default_severity="Info",
+        fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D10(ctx: CrawlContext) -> Optional[Finding]:
-    # Folded into D09 (meta description too thin for AI) so a short description is
-    # flagged once, not twice. Kept registered so existing precedence/suppression
-    # rules stay stable; it no longer emits its own finding.
-    return None
+    return _check_text_bound(ctx, "D10", ctx.url_row.meta_desc if ctx.url_row else None, "description", "max")
+
 
 @register(
     CheckSpec(
@@ -290,9 +263,9 @@ def check_D11(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D12",
         domain="Titles, meta and headings",
-        title="Missing H1",
-        description="Detects: Missing H1",
-        why_it_matters="Lost relevance signal",
+        title="No H1 on the page",
+        description="No H1 on the page",
+        why_it_matters="A main heading helps readers identify the topic.",
         default_severity="Medium",
         fix_tier="REVIEW",
         data_source="C",
@@ -300,15 +273,15 @@ def check_D11(ctx: CrawlContext) -> Optional[Finding]:
     )
 )
 def check_D12(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.url_row and ctx.url_row.status == 200 and not ctx.url_row.h1:
+    if ctx.url_row and ctx.url_row.status == 200 and _is_html_page(ctx) and not ctx.url_row.h1:
         return Finding(
             check_id="D12",
             severity="Medium",
             tier="REVIEW",
             affected_urls=[ctx.url],
             wp_object_map={},
-            evidence={},
-            why_it_matters="Lost relevance signal",
+            evidence={"count": 0},
+            why_it_matters="A main heading helps readers identify the topic.",
             recommended_fix="Add one descriptive H1."
         )
     return None
@@ -317,26 +290,26 @@ def check_D12(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D13",
         domain="Titles, meta and headings",
-        title="Multiple H1s",
-        description="Detects: Multiple H1s",
-        why_it_matters="Diluted primary topic (context-dependent)",
-        default_severity="Low",
+        title="More than one H1 on the page",
+        description="More than one H1 on the page",
+        why_it_matters="Check that readers can identify the main heading.",
+        default_severity="Info",
         fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D13(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.url_row and ctx.url_row.h1 and len(ctx.url_row.h1) > 1:
+    if ctx.url_row and _is_html_page(ctx) and ctx.url_row.h1 and len(ctx.url_row.h1) > 1:
         return Finding(
             check_id="D13",
-            severity="Low",
+            severity="Info",
             tier="REVIEW",
             affected_urls=[ctx.url],
             wp_object_map={},
             evidence={"count": len(ctx.url_row.h1)},
-            why_it_matters="Diluted primary topic (context-dependent)",
-            recommended_fix="Prefer a single H1 (context-dependent)."
+            why_it_matters="Check that readers can identify the main heading.",
+            recommended_fix="Review the heading hierarchy and identify the main heading."
         )
     return None
 
@@ -463,7 +436,7 @@ def check_D17(ctx: CrawlContext) -> Optional[Finding]:
         domain="Titles, meta and headings",
         title="Meta keywords tag present",
         description="Detects: Meta keywords tag present",
-        why_it_matters="Legacy/ignored; sometimes spam signal",
+        why_it_matters="Google ignores meta keywords. Yandex may use them for query relevance.",
         default_severity="Low",
         fix_tier="AUTO",
         data_source="C",
@@ -479,8 +452,8 @@ def check_D18(ctx: CrawlContext) -> Optional[Finding]:
             affected_urls=[ctx.url],
             wp_object_map={},
             evidence={},
-            why_it_matters="Legacy/ignored; sometimes spam signal",
-            recommended_fix="Remove the meta keywords tag."
+            why_it_matters="Google ignores meta keywords. Yandex may use them for query relevance.",
+            recommended_fix="Review the field if it is maintained for Yandex."
         )
     return None
 
@@ -488,8 +461,8 @@ def check_D18(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D19",
         domain="Titles, meta and headings",
-        title="Missing/incorrect OG + Twitter Card tags",
-        description="Detects: Missing/incorrect OG + Twitter Card tags",
+        title="Missing Open Graph preview fields",
+        description="Detects: Missing Open Graph preview fields",
         why_it_matters="Poor social/preview rendering",
         default_severity="Low",
         fix_tier="AUTO",
@@ -516,7 +489,7 @@ def check_D19(ctx: CrawlContext) -> Optional[Finding]:
                 wp_object_map={},
                 evidence={"missing": missing},
                 why_it_matters="Poor social/preview rendering",
-                recommended_fix="Add OG + Twitter Card tags for rich previews."
+                recommended_fix="Add the listed Open Graph fields to complete the link preview."
             )
     return None
 
@@ -552,32 +525,37 @@ def check_D20(ctx: CrawlContext) -> Optional[Finding]:
     CheckSpec(
         check_id="D21",
         domain="Titles, meta and headings",
-        title="Heading over 70 characters",
-        description="Detects: Heading over 70 characters",
-        why_it_matters="Too long for readability",
-        default_severity="Low",
+        title="Heading length outside the configured range",
+        description="Heading length outside the configured range",
+        why_it_matters="A heading falls outside the editorial range selected for its level.",
+        default_severity="Info",
         fix_tier="REVIEW",
         data_source="C",
         fix_template=None,
     )
 )
 def check_D21(ctx: CrawlContext) -> Optional[Finding]:
-    if ctx.url_row:
-        headings = {
-            1: ctx.url_row.h1 or [],
-            2: ctx.url_row.h2 or [],
-        }
-        long_h = [(lvl, t) for lvl in (1, 2) for t in headings.get(lvl, []) if len(t) > 70]
-        if long_h:
-            return Finding(
-                check_id="D21",
-                severity="Low",
-                tier="REVIEW",
-                affected_urls=[ctx.url],
-                wp_object_map={},
-                evidence={"examples": [t for _, t in long_h[:3]]},
-                why_it_matters="Too long for readability",
-                recommended_fix="Tighten long headings."
-            )
-    return None
-
+    if not ctx.url_row:
+        return None
+    headings = []
+    for level in range(1, 7):
+        tag = f"h{level}"
+        minimum = ctx.tag_lengths[f"{tag}_min_chars"]
+        maximum = ctx.tag_lengths[f"{tag}_max_chars"]
+        if not (minimum or maximum):
+            continue
+        for position, text in enumerate(getattr(ctx.url_row, tag) or [], 1):
+            chars = len(text.strip())
+            if chars and (chars < minimum or 0 < maximum < chars):
+                headings.append({
+                    "tag": tag, "position": position, "chars": chars,
+                    "min_chars": minimum, "max_chars": maximum,
+                })
+    if not headings:
+        return None
+    return Finding(
+        check_id="D21", severity="Info", tier="REVIEW", affected_urls=[ctx.url],
+        wp_object_map={}, evidence={"headings": headings},
+        why_it_matters="A heading falls outside the editorial range selected for its level.",
+        recommended_fix="Review whether each heading clearly describes its section.",
+    )

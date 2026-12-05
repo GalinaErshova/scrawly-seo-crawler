@@ -1,4 +1,12 @@
 export default {
+  "Tag length ranges": "Длина тегов",
+  "Set editorial bounds in characters. Zero disables that bound.": "Укажите редакционные границы в символах. Ноль отключает соответствующую границу.",
+  "Tag": "Тег",
+  "Minimum": "Минимум",
+  "Maximum": "Максимум",
+  "Minimum for {tag}": "Минимум для {tag}",
+  "Maximum for {tag}": "Максимум для {tag}",
+  "Maximum must be at least the minimum, or zero to disable it.": "Укажите максимум не меньше минимума или введите ноль, чтобы отключить верхнюю границу.",
   "Scrawly (default)": "Scrawly (по умолчанию)",
   "Spider": "Обход",
   "Scope & discovery": "Область обхода и поиск URL",

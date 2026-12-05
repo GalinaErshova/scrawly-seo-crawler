@@ -7,6 +7,7 @@ import structlog
 from sentinelseo.audit.context import SiteContext, Thresholds
 from sentinelseo.checks.registry import CrawlContext, Finding, get_all_checks
 from sentinelseo.checks.site_level.registry import get_site_level_checks
+from sentinelseo.checks.tag_lengths import resolve_tag_lengths
 
 log = structlog.get_logger(__name__)
 
@@ -134,9 +135,10 @@ def run_audit(site: SiteContext) -> list[Finding]:
             url_checks.append((check_id, spec, fn))
 
     # PASS 1 - per-URL pure checks
+    limits = resolve_tag_lengths(site.config)
     tasks = []
     for url, page in site.pages.items():
-        tasks.append((url, page, url_checks))
+        tasks.append((url, replace(page, tag_lengths=limits), url_checks))
 
     with ThreadPoolExecutor() as executor:
         for results in executor.map(_run_single_url, tasks):

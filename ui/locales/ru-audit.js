@@ -1,4 +1,8 @@
 export default {
+  "Disabled": "Отключено",
+  "Characters": "Символов",
+  "Position": "Номер",
+  "Heading": "Заголовок",
   " ({count} couldn’t be written)": " (не удалось записать: {count})",
   "**Fixed by agent - {label}** · {count} {pages} written to WordPress (each with a rollback snapshot):": "**Исправлено агентом — {label}** · Страниц изменено в WordPress: {count}. Данные для отката сохранены.",
   "**Suggested - {label}** · {count}:": "**Предложения — {label}** · {count}:",

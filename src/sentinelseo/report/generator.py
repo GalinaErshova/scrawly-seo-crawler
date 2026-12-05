@@ -146,6 +146,23 @@ def _sev_bar(sev: dict[str, int]) -> str:
     )
 
 
+def _tag_measurements(evidence: dict[str, Any]) -> str:
+    if "count" in evidence:
+        return f" · H1 count: {_esc(str(evidence['count']))}"
+    details = []
+    for item in evidence.get("headings", [evidence]):
+        if "chars" not in item:
+            continue
+        label = f"{item['tag'].upper()} #{item['position']}: " if "tag" in item else ""
+        bounds = []
+        if item.get("min_chars"):
+            bounds.append(f"min {item['min_chars']}")
+        if item.get("max_chars"):
+            bounds.append(f"max {item['max_chars']}")
+        details.append(f"{label}{item['chars']} characters ({', '.join(bounds)})")
+    return " · " + _esc(" / ".join(details)) if details else ""
+
+
 class ReportGenerator:
     def __init__(self, template_dir: str | None = None) -> None:
         # Kept for API compatibility; the report is now rendered directly.
@@ -400,7 +417,10 @@ class ReportGenerator:
                 urls = _affected(i)
                 n = len(urls)
                 fix = getattr(i, "recommended_fix", "") or ""
-                links = "".join(f"<li>{_link(u)}</li>" for u in urls)
+                by_url = (i.evidence or {}).get("by_url", {})
+                links = "".join(
+                    f"<li>{_link(u)}{_tag_measurements(by_url.get(u, {}))}</li>" for u in urls
+                )
                 urls_html = f'<ul class="fd-urls">{links}</ul>' if urls else ""
                 items.append(
                     f'<div class="fd-item">'
@@ -423,17 +443,19 @@ class ReportGenerator:
         for u in d["urls"]:
             st = u.status or 0
             idx = "Yes" if u.indexable else "No"
+            h1_count = len(u.h1) if isinstance(u.h1, list) else "—"
             inv_rows.append(
                 f'<tr><td class="inv-url">{_link(u.address)}</td>'
                 f'<td><span class="stc {_status_class(st)}">{st or "—"}</span></td>'
                 f'<td class="inv-idx{"" if u.indexable else " inv-no"}">{idx}</td>'
                 f'<td class="inv-num">{u.depth if u.depth is not None else "—"}</td>'
                 f'<td class="inv-num">{u.word_count or 0}</td>'
+                f'<td class="inv-num">{h1_count}</td>'
                 f'<td class="inv-t">{_esc((u.title or "")[:90])}</td></tr>'
             )
         inventory_html = (
             '<table class="inv-table"><thead><tr><th>URL</th><th>Status</th><th>Index</th>'
-            '<th>Depth</th><th>Words</th><th>Title</th></tr></thead>'
+            '<th>Depth</th><th>Words</th><th>H1 count</th><th>Title</th></tr></thead>'
             f'<tbody>{"".join(inv_rows)}</tbody></table>'
             if inv_rows else '<p class="muted">No pages crawled.</p>'
         )

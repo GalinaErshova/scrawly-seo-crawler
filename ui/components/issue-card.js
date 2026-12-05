@@ -1,3 +1,4 @@
+import { tagEvidenceTable } from './tag-evidence.js';
 import { t } from '../i18n.js';
 const _esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -23,7 +24,8 @@ export function createIssueCard(issue, canFix = false, fixedCount = 0) {
   // site would otherwise let that site run script in the auditor's browser.
   // Truncate BEFORE escaping: slicing escaped output can cut an entity in half
   // (`&lt;` → `&l`) and render mojibake.
-  const ev = issue.evidence && Object.keys(issue.evidence).length
+  const table = tagEvidenceTable(issue);
+  const ev = !table && issue.evidence && Object.keys(issue.evidence).length
     ? Object.entries(issue.evidence).slice(0, 3)
         .map(([k, v]) => `${_esc(String(k).slice(0, 40))}: ${_esc(String(v).slice(0, 80))}`)
         .join(' · ')
@@ -38,6 +40,7 @@ export function createIssueCard(issue, canFix = false, fixedCount = 0) {
         </div>
         <p class="text-sm" style="margin-bottom: var(--space-1);">${_esc(issue.why_it_matters) || t("No rationale provided.")}</p>
         ${issue.recommended_fix ? `<p class="text-sm" style="margin-bottom: var(--space-1); color: var(--text-secondary);"><strong>${t("Fix:")}</strong> ${_esc(issue.recommended_fix)}</p>` : ''}
+        ${table ? `<details><summary>${t("Evidence")}</summary>${table}</details>` : ''}
         ${ev ? `<p class="text-sm mono" style="margin-bottom: var(--space-1); color: var(--text-secondary); font-size: 11px;">${t("Evidence:")} ${ev}</p>` : ''}
         <div class="flex gap-2" style="align-items:center;">
           <span class="badge badge-tier">${_esc(TIER_LABEL[issue.tier] || issue.tier || '')}</span>

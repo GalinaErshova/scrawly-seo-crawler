@@ -56,14 +56,8 @@ export class Drawer {
     const statusColor = d.status === 200 ? 'passed' : (d.status >= 400 ? 'critical' : 'warning');
     const outlinks = this._outlinks();
     const inlinks = this._inlinks();
-    const titleLen = (d.title || '').length;
-    const metaLen = (d.meta_desc || '').length;
-    // Rough pixel width (avg ~8px/char at Arial 18/13) for SERP truncation hints.
-    const titlePx = Math.round(titleLen * 8.5);
-    const titleFit = titlePx <= 580;
-    // A detailed description gives AI real context; ~120+ chars is a healthy floor.
-    // Long is fine, so there is no upper limit here.
-    const metaFit = metaLen >= 120;
+    const titleLen = Array.from((d.title || '').trim()).length;
+    const metaLen = Array.from((d.meta_desc || '').trim()).length;
 
     let host = ''; try { host = new URL(d.address).hostname; } catch { /* */ }
 
@@ -90,8 +84,8 @@ export class Drawer {
         <div class="serp-desc">${esc(d.meta_desc || t("No meta description found for this page."))}</div>
       </div>
       <div class="serp-meta">
-        <span class="${titleFit ? 'ok' : 'warn'}">${t("Title {count} chars · ~{pixels}px", { count: titleLen, pixels: titlePx })} ${titleFit ? '✓' : t("· may truncate")}</span>
-        <span class="${metaFit ? 'ok' : 'warn'}">${t("Meta {count} chars", { count: metaLen })} ${metaFit ? t("· good for AI ✓") : (metaLen ? t("· too thin for AI") : t("· missing"))}</span>
+        <span>${t("Title {count} chars", { count: titleLen })}</span>
+        <span>${t("Meta {count} chars", { count: metaLen })}</span>
       </div>
 
       <h3>${t("Technical")}</h3>
@@ -101,6 +95,7 @@ export class Drawer {
         <dt>Canonical</dt><dd>${esc(d.canonical || ' - ')}</dd>
         <dt>Meta Robots</dt><dd>${esc(d.meta_robots || ' - ')}</dd>
         <dt>X-Robots-Tag</dt><dd>${esc(d.x_robots || ' - ')}</dd>
+        <dt>${t("H1 count")}</dt><dd>${Array.isArray(d.h1) ? d.h1.length : '–'}</dd>
         <dt>H1</dt><dd>${esc(Array.isArray(d.h1) ? d.h1.join(' | ') : (d.h1 || ' - '))}</dd>
         <dt>${t("Word count")}</dt><dd>${d.word_count ?? ' - '}</dd>
         <dt>${t("Readability")}</dt><dd>${d.readability == null ? ' - ' : d.readability + ' (Flesch)'}</dd>

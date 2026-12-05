@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -108,7 +110,7 @@ class TestBridge:
         monkeypatch.setattr(api, "_fetch", lambda path, owner, timeout=0: b"<html>report</html>")
         assert api.open_report(5, "") is True
         assert opened and opened[0].startswith("file://")
-        path = Path(opened[0][len("file://"):])
+        path = Path(url2pathname(urlsplit(opened[0]).path))
         assert path.read_bytes() == b"<html>report</html>"
         path.unlink()
 

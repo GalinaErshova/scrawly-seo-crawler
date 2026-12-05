@@ -97,7 +97,7 @@ how to fix it, and the exact pages affected.
 |---|---|
 | **Crawlability and indexability** | robots.txt rules, meta robots and `X-Robots-Tag`, noindex conflicts, orphan pages, crawl depth |
 | **Response codes and redirects** | 4xx and 5xx pages, redirect chains and loops, temporary vs permanent redirects |
-| **Titles, meta and headings** | missing, duplicate, too long or too short titles; pixel-width truncation; meta descriptions too thin for AI; H1 and heading order |
+| **Titles, meta and headings** | missing and duplicate tags, adjustable character ranges for titles, descriptions and H1–H6, H1 counts and heading order |
 | **Canonicalization** | missing, conflicting, cross-domain or non-indexable canonicals |
 | **Content quality** | thin and duplicate content, near-duplicates, readability |
 | **Structured data** | JSON-LD, Microdata and RDFa, with schema validation |

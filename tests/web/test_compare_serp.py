@@ -161,7 +161,7 @@ def test_serp_generate_full_flow(monkeypatch: Any) -> None:
     monkeypatch.setattr(prov, "ai_complete", lambda *a, **k: (
         '{"title": "Acme Widgets for Makers", "description": "Acme makes durable, '
         'maker-grade widgets, plus guides and support to help you pick the right one '
-        'for any build project at home."}'))
+        'for any build project at home or in a shared workshop."}'))
     monkeypatch.setattr(prov, "is_configured", lambda cfg: True)
 
     r = client.post("/api/serp/generate", json={"url": "acme.test"})
@@ -239,3 +239,19 @@ def test_batch_description_requires_configured_ai(monkeypatch: pytest.MonkeyPatc
         result = client.post("/api/serp/description", json={"url": "http://localhost:8080/"})
     assert result.status_code == 400
     assert result.json()["detail"] == {"code": "ai_unconfigured"}
+
+
+def test_serp_edit_uses_saved_crawl_limits() -> None:
+    from sentinelseo.db.models import Crawl
+    from sentinelseo.db.session import SessionLocal
+
+    with SessionLocal() as db:
+        crawl = Crawl(client_id=1, config={"description_min_chars": 0, "description_max_chars": 4})
+        db.add(crawl)
+        db.commit()
+        crawl_id = crawl.id
+    row = {"title": "Станки", "description": "Станки"}
+    body = client.post("/api/serp/preview", json={"crawl_id": crawl_id, "rows": [row]}).json()
+    assert body["rows"][0]["desc_above_max"]
+    assert body["summary"]["desc_below_min"] == 0
+    assert client.get(f"/api/audit/status/{crawl_id}").json()["tag_limits"]["description_max_chars"] == 4

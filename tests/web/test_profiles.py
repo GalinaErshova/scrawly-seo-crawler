@@ -46,3 +46,16 @@ def test_preset_delete_blocked() -> None:
     presets = [p for p in client.get("/api/profiles").json() if p["is_preset"]]
     r = client.delete(f"/api/profiles/{presets[0]['id']}")
     assert r.status_code == 400
+
+
+def test_profile_tag_ranges_validate_merged_bounds() -> None:
+    result = client.post("/api/profiles", json={"name": "Tag limits", "data": {"title_min_chars": 12}})
+    assert result.status_code == 200
+    path = "/api/profiles/" + str(result.json()["id"])
+    try:
+        assert client.put(path, json={"data": {"title_max_chars": 11}}).status_code == 422
+        assert client.put(path, json={"data": {"h6_min_chars": -1}}).status_code == 422
+        saved = client.put(path, json={"data": {"title_max_chars": 0}}).json()["data"]
+        assert (saved["title_min_chars"], saved["title_max_chars"]) == (12, 0)
+    finally:
+        client.delete(path)

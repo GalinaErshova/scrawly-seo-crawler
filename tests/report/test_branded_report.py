@@ -12,7 +12,7 @@ def _seed() -> int:
     db.refresh(crawl)
     cid = int(crawl.id)
     db.add_all([
-        URL(crawl_id=cid, address="https://report.example/", status=200, indexable=True, depth=0, word_count=800),
+        URL(crawl_id=cid, address="https://report.example/", status=200, indexable=True, depth=0, word_count=800, h1=["Overview", ""]),
         URL(crawl_id=cid, address="https://report.example/x", status=404, indexable=False, depth=1),
     ])
     db.add(Issue(
@@ -48,6 +48,8 @@ def test_report_renders_self_contained_html() -> None:
     # Complete + detailed: a full page inventory of every crawled URL.
     assert "Page inventory" in html
     assert "800" in html   # the seeded page's word count appears in the inventory
+    assert "<th>H1 count</th>" in html
+    assert '<td class="inv-num">800</td><td class="inv-num">2</td>' in html
     assert "/x" in html    # both crawled URL paths are listed
     # Self-contained: no external stylesheet/script/font references.
     assert '<link rel="stylesheet"' not in html

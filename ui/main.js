@@ -665,7 +665,7 @@ async function loadCrawlData(crawlId) {
   currentCrawlData = { issues: [], urls: [] };
   explorer.setRows([]);
   document.getElementById('explorer-crawl-status').hidden = true;
-  refreshSavedPageStatus(crawlId, seq);
+  const savedStatus = refreshSavedPageStatus(crawlId, seq);
   const known = crawlsById[crawlId];
   document.getElementById('active-project-name').textContent =
     translate('Loading {name}...', { name: known?.client_name || translate('audit') });
@@ -700,7 +700,7 @@ async function loadCrawlData(crawlId) {
     aiAssistant.refreshContext();   // keep the assistant's "Analyzing: …" fresh
 
     loadDashboard(crawlId);
-    fetchUrls(crawlId, seq);
+    fetchUrls(crawlId, seq, savedStatus);
 
   } catch(e) {
     console.error("Error loading crawl data", e);
@@ -713,21 +713,22 @@ async function refreshSavedPageStatus(crawlId, seq) {
   const notice = document.getElementById('explorer-crawl-status');
   const partial = isPartialCrawl(status);
   notice.hidden = !partial;
-  if (!partial) return;
+  if (!partial) return status;
   const stopped = ['failed', 'interrupted'].includes(status.phase);
   notice.querySelector('span').textContent =
     `${stopped || status.resumable ? translate('Audit interrupted') : translate('Audit in progress')} · ${formatCrawlProgress(status)}`;
   const button = notice.querySelector('button');
   button.hidden = !status.resumable;
   button.onclick = () => resumeCrawl(crawlId, button);
+  return status;
 }
 
-async function fetchUrls(crawlId, seq = _loadSeq) {
-  const urls = await fetchJson(`/urls/${crawlId}`);
+async function fetchUrls(crawlId, seq, savedStatus) {
+  const [urls, status] = await Promise.all([fetchJson(`/urls/${crawlId}`), savedStatus]);
   if (seq !== _loadSeq) return;
   if (urls) {
     currentCrawlData.urls = urls || [];
-    explorer.setRows(urls || []);
+    explorer.setRows(urls, status?.tag_limits);
   }
 }
 

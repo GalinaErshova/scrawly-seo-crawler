@@ -1,3 +1,4 @@
+import { tagEvidenceTable } from './tag-evidence.js';
 import { locale, t } from '../i18n.js';
 // ui/components/issues-view.js — Issues & Audits, rebuilt around triage.
 //
@@ -128,7 +129,8 @@ export class IssuesView {
   _detail(i) {
     // Truncate BEFORE escaping — slicing escaped output can cut an entity in
     // half (`&lt;` → `&l`) and render as mojibake.
-    const ev = i.evidence && Object.keys(i.evidence).length
+    const table = tagEvidenceTable(i);
+    const ev = !table && i.evidence && Object.keys(i.evidence).length
       ? Object.entries(i.evidence).slice(0, 5)
           .map(([k, v]) => `${esc(String(k).slice(0, 60))}: ${esc(String(v).slice(0, 160))}`)
           .join(' · ')
@@ -141,6 +143,7 @@ export class IssuesView {
     return `<div class="iss-detail">
       ${i.recommended_fix ? `<div class="iss-detail-row"><b>${t("Recommended fix")}</b>${esc(i.recommended_fix)}</div>` : ''}
       ${i.why_it_matters ? `<div class="iss-detail-row"><b>${t("Why it matters")}</b>${esc(i.why_it_matters)}</div>` : ''}
+      ${table ? `<div class="iss-detail-row"><b>${t("Evidence")}</b>${table}</div>` : ''}
       ${ev ? `<div class="iss-detail-row"><b>${t("Evidence")}</b><span class="iss-ev mono">${ev}</span></div>` : ''}
       <div class="iss-tier">
         ${tierNote ? `<span>${esc(tierNote)}</span>` : ''}

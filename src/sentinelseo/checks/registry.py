@@ -1,5 +1,8 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
+
+from sentinelseo.checks.tag_lengths import TAG_LENGTH_DEFAULTS
 
 
 @dataclass
@@ -43,6 +46,10 @@ class CrawlContext:
     # once each (single-parse contract D07) instead of re-parsing per check.
     _dom_cache: dict[str, Any] = field(
         default_factory=dict, repr=False, compare=False
+    )
+
+    tag_lengths: Mapping[str, int] = field(
+        default_factory=TAG_LENGTH_DEFAULTS.copy, kw_only=True, repr=False
     )
 
     def dom(self, use_rendered: bool = False) -> Any:

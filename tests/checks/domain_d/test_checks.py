@@ -1,6 +1,10 @@
 from dataclasses import dataclass
 from typing import Optional
 
+import pytest
+
+from sentinelseo.audit.context import SiteContext
+from sentinelseo.audit.runner import run_audit
 from sentinelseo.checks.domain_d.checks import (
     check_D01,
     check_D02,
@@ -25,7 +29,9 @@ from sentinelseo.checks.domain_d.checks import (
     check_D21,
 )
 from sentinelseo.checks.registry import CrawlContext
+from sentinelseo.checks.tag_lengths import resolve_tag_lengths
 from sentinelseo.crawl.models import URLRow
+from sentinelseo.crawl.parser import parse_html
 
 
 @dataclass
@@ -86,33 +92,13 @@ def test_check_D01_boundary() -> None:
 def test_check_D02_returns_none() -> None:
     assert check_D02(CrawlContext(url="http://test.com")) is None
 
-# D03: Title too long (>~60 chars / ~575px)
-def test_check_D03_positive() -> None:
-    ctx = CrawlContext(url="http://test.com", title="W" * 34, url_row=make_url_row()) # 34 * 17 = 578px
-    finding = check_D03(ctx)
-    assert finding is not None
-    assert finding.check_id == "D03"
+def test_title_checks_use_inclusive_character_range() -> None:
+    for size, too_short, too_long in [(49, True, False), (50, False, False),
+                                      (65, False, False), (66, False, True)]:
+        ctx = CrawlContext(url="http://test.com", title=" " + "Ш" * size + " ")
+        assert (check_D03(ctx) is not None) == too_long
+        assert (check_D04(ctx) is not None) == too_short
 
-def test_check_D03_negative() -> None:
-    ctx = CrawlContext(url="http://test.com", title="W" * 32, url_row=make_url_row()) # 32 * 17 = 544px
-    assert check_D03(ctx) is None
-
-def test_check_D03_boundary() -> None:
-    ctx = CrawlContext(url="http://test.com", title="W" * 33, url_row=make_url_row()) # 33 * 17 = 561px exactly
-    assert check_D03(ctx) is None
-
-# D04: Title too short (<~30 chars)
-def test_check_D04_positive() -> None:
-    ctx = CrawlContext(url="http://test.com", title="w" * 15, url_row=make_url_row()) # 15 * 13 = 195px
-    assert check_D04(ctx) is not None
-
-def test_check_D04_negative() -> None:
-    ctx = CrawlContext(url="http://test.com", title="w" * 16, url_row=make_url_row()) # 16 * 13 = 208px
-    assert check_D04(ctx) is None
-
-def test_check_D04_boundary() -> None:
-    ctx = CrawlContext(url="http://test.com", title="W" * 11 + "a", url_row=make_url_row()) # 11*17 + 9 = 196
-    assert check_D04(ctx) is not None
 
 # D05: Multiple title tags
 def test_check_D05_positive() -> None:
@@ -153,33 +139,21 @@ def test_check_D07_boundary() -> None:
 def test_check_D08_returns_none() -> None:
     assert check_D08(CrawlContext(url="http://test.com")) is None
 
-# D09: Meta description too thin for AI (present but < 120 chars). Length is no
-# longer penalised, so a long, detailed description is fine.
-def test_check_D09_positive_thin() -> None:
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(meta_desc="Short summary."))  # 14 chars
-    assert check_D09(ctx) is not None
+def test_description_checks_use_inclusive_character_range() -> None:
+    for size, too_short, too_long in [(129, True, False), (130, False, False),
+                                      (160, False, False), (161, False, True)]:
+        ctx = CrawlContext(url="http://test.com", url_row=make_url_row(meta_desc="я" * size))
+        assert (check_D09(ctx) is not None) == too_short
+        assert (check_D10(ctx) is not None) == too_long
 
-def test_check_D09_negative_detailed() -> None:
-    # A long, entity-rich description is good — no finding, no upper limit.
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(meta_desc="W" * 200))
+
+@pytest.mark.parametrize("text", [None, "", "   "])
+def test_empty_description_only_fires_missing_check(text: Optional[str]) -> None:
+    ctx = CrawlContext(url="http://localhost:8080/", url_row=make_url_row(meta_desc=text))
+    assert check_D07(ctx) is not None
     assert check_D09(ctx) is None
-
-def test_check_D09_boundary_120() -> None:
-    assert check_D09(CrawlContext(url="http://t", url_row=make_url_row(meta_desc="W" * 120))) is None
-    assert check_D09(CrawlContext(url="http://t", url_row=make_url_row(meta_desc="W" * 119))) is not None
-
-def test_check_D09_ignores_missing() -> None:
-    # Missing is D07's job, not D09's.
-    assert check_D09(CrawlContext(url="http://t", url_row=make_url_row(meta_desc=None))) is None
-
-# D10 is folded into D09 (thin-for-AI), so it no longer emits its own finding.
-def test_check_D10_is_folded_into_D09() -> None:
-    assert check_D10(CrawlContext(url="http://t", url_row=make_url_row(meta_desc="W" * 29))) is None
-    assert check_D10(CrawlContext(url="http://t", url_row=make_url_row(meta_desc="W" * 200))) is None
-
-def test_check_D10_boundary() -> None:
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(meta_desc=""))
     assert check_D10(ctx) is None
+
 
 # D11: Multiple meta descriptions
 def test_check_D11_positive() -> None:
@@ -315,16 +289,65 @@ def test_check_D20_boundary() -> None:
     ctx = CrawlContext(url="http://test.com", raw_html="<title>No viewport</title>", url_row=make_url_row(status=404))
     assert check_D20(ctx) is None
 
-# D21: Heading over 70 chars
-def test_check_D21_positive() -> None:
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(h1=["A" * 71]))
-    assert check_D21(ctx) is not None
-
-def test_check_D21_negative() -> None:
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(h1=["A" * 70]))
+@pytest.mark.parametrize("level", range(1, 7))
+def test_heading_ranges_are_opt_in_and_apply_to_every_heading(level: int) -> None:
+    tag = f"h{level}"
+    ctx = CrawlContext(url="http://localhost:8080/", url_row=make_url_row())
+    setattr(ctx.url_row, tag, ["", "я", "аа", "ааа", "аааа", "а" * 100])
     assert check_D21(ctx) is None
 
-def test_check_D21_boundary() -> None:
-    ctx = CrawlContext(url="http://test.com", url_row=make_url_row(h2=["A" * 71]))
-    assert check_D21(ctx) is not None
+    ctx.tag_lengths = resolve_tag_lengths({f"{tag}_min_chars": 2, f"{tag}_max_chars": 3})
+    finding = check_D21(ctx)
+    assert finding is not None
+    assert finding.evidence["headings"] == [
+        {"tag": tag, "position": pos, "chars": chars, "min_chars": 2, "max_chars": 3}
+        for pos, chars in [(2, 1), (5, 4), (6, 100)]
+    ]
 
+
+def test_h1_counts_include_empty_elements_and_exclude_markup_in_scripts() -> None:
+    html = "<!-- <h1>hidden</h1> --><script>'<h1>x</h1>'</script><H1></H1><h1>First</h1>"
+    row, _, _ = parse_html("http://localhost:8080/", html)
+    ctx = CrawlContext(url=row.address, url_row=row, raw_html=html)
+    assert row.h1 == ["", "First"]
+    assert check_D12(ctx) is None
+    counted = check_D13(ctx)
+    assert counted is not None and counted.evidence["count"] == 2
+    assert check_D16(ctx) is not None
+
+
+def test_audit_uses_profile_limits_without_modifying_input_pages() -> None:
+    page = CrawlContext(url="http://localhost:8080/", title="123456",
+                        url_row=make_url_row(h1=["A"], meta_desc="Short."))
+    site = SiteContext(page.url, {page.url: page}, config={
+        "title_min_chars": 0, "title_max_chars": 5, "description_min_chars": 0,
+        "h1_min_chars": 2,
+    })
+    findings = {f.check_id: f for f in run_audit(site)}
+    assert findings["D03"].evidence == {"chars": 6, "min_chars": 0, "max_chars": 5}
+    assert findings["D03"].severity == "Info"
+    assert "D09" not in findings and "D21" in findings
+    site.config.clear()
+    fresh = {f.check_id for f in run_audit(site)}
+    assert "D03" not in fresh and "D21" not in fresh
+    assert "D04" in fresh and "D09" in fresh
+    assert page.tag_lengths["title_min_chars"] == 50
+
+
+@pytest.mark.parametrize("invalid", [
+    {"title_min_chars": -1}, {"description_max_chars": True}, {"h1_max_chars": 3.5},
+    {"h6_min_chars": "4"}, {"h5_min_chars": 4, "h5_max_chars": 2},
+])
+def test_invalid_profile_limits(invalid: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        resolve_tag_lengths(invalid)
+
+
+
+def test_pdf_metadata_is_outside_html_tag_checks() -> None:
+    row = make_url_row()
+    row.content_type = "application/pdf"
+    ctx = CrawlContext(url=row.address, url_row=row, title="Short")
+    assert check_D12(ctx) is None
+    assert check_D07(ctx) is None
+    assert check_D04(ctx) is None

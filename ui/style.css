@@ -731,3 +731,7 @@ p { margin: 0 0 var(--space-2) 0; color: var(--text-secondary); }
 .fb-send { background: var(--accent); color: #fff; border-color: transparent; }
 .fb-send:hover { filter: brightness(1.05); }
 .fb-send:disabled { opacity: .6; cursor: default; }
+
+.cfg-range-table { border-spacing: 0; text-align: left; }
+.cfg-range-table th, .cfg-range-table td { padding: 3px var(--space-2) 3px 0; }
+.cfg-range-table input.cfg-num { width: 7ch; }

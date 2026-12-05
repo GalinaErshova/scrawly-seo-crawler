@@ -11,6 +11,15 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const pathOf = (u) => { try { return new URL(u).pathname || '/'; } catch { return u; } };
 
+function rangeNote(below, above) {
+  if (below) return t('Below the minimum in this audit profile.');
+  if (above) return t('Above the maximum in this audit profile.');
+  return '';
+}
+
+function titleOutside(r) { return r.title_below_min || r.title_above_max; }
+function descriptionOutside(r) { return r.desc_below_min || r.desc_above_max; }
+
 export class SerpView {
   constructor(container, apiBase) {
     this.el = container;
@@ -26,7 +35,7 @@ export class SerpView {
     this.el.innerHTML = `
       <h1 style="margin-bottom:4px;">${t("Titles & descriptions")}</h1>
       <p style="margin-bottom:var(--space-3); max-width:70ch;">
-        ${t("Your title and description are the first things Google and AI assistants read about a page. We check that your title fits on Google, and that your description gives AI enough detail to understand and recommend your page.")} ${t("Use Write with AI to draft a stronger version from the page's own content.")}</p>
+        ${t("Compare lengths with the audit profile and preview the title width. Search results can vary by query and device.")} ${t("Use Write with AI to draft a stronger version from the page's own content.")}</p>
       <div class="srp-stats"></div>
       <div class="srp-filters"></div>
       <div class="srp-list"></div>`;
@@ -42,9 +51,9 @@ export class SerpView {
       });
       const d = await r.json();
       this.rows = d.rows || [];
-      this.summary = d.summary || {};
+      this._recount();
       this.crawlId = crawlId;
-      // Weakest first (thin-for-AI, then over-long titles), sorted once so an
+      // Group pages needing attention first, sorted once so an
       // edit re-measures in place instead of reshuffling the list under you.
       this.rows.sort((a, b) => this._score(b) - this._score(a));
     } catch { this.rows = []; this.summary = {}; }
@@ -52,15 +61,16 @@ export class SerpView {
   }
 
   _score(r) {
-    return (r.desc_ai_thin ? 2 : 0) + (r.title_truncated ? 1 : 0);
+    return Number(Boolean(titleOutside(r))) + Number(Boolean(descriptionOutside(r)))
+      + Number(!r.title_chars) + Number(!r.desc_chars);
   }
 
   /** Recount the summary chips from the current (possibly edited) rows. */
   _recount() {
     this.summary = {
       total: this.rows.length,
-      title_truncated: this.rows.filter(r => r.title_truncated).length,
-      desc_ai_thin: this.rows.filter(r => r.desc_ai_thin).length,
+      titles_outside: this.rows.filter(titleOutside).length,
+      descriptions_outside: this.rows.filter(descriptionOutside).length,
     };
   }
 
@@ -71,7 +81,7 @@ export class SerpView {
     try {
       const r = await fetch(`${this.api}/serp/preview`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows: [{ url: cur.url, title, description }] }),
+        body: JSON.stringify({ crawl_id: this.crawlId, rows: [{ url: cur.url, title, description }] }),
       });
       const d = await r.json();
       if (d.rows?.[0]) {
@@ -116,7 +126,7 @@ export class SerpView {
     try {
       const r = await fetch(`${this.api}/serp/generate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: this.rows[i].url }),
+        body: JSON.stringify({ crawl_id: this.crawlId, url: this.rows[i].url }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
@@ -137,12 +147,12 @@ export class SerpView {
     const chip = (label, v, cls = '') => `<span class="chip-stat ${cls}">${v ?? 0}<small>${t(label)}</small></span>`;
     this.el.querySelector('.srp-stats').innerHTML =
       chip('pages', s.total) +
-      chip('titles too long for Google', s.title_truncated, s.title_truncated ? 'danger' : '') +
-      chip('descriptions too thin for AI', s.desc_ai_thin, s.desc_ai_thin ? 'warn' : '');
+      chip('titles outside profile range', s.titles_outside, s.titles_outside ? 'warn' : '') +
+      chip('descriptions outside profile range', s.descriptions_outside, s.descriptions_outside ? 'warn' : '');
 
     const counts = {
       all: this.rows.length,
-      attention: this.rows.filter(r => r.title_truncated || r.desc_ai_thin).length,
+      attention: this.rows.filter(r => this._score(r) > 0).length,
     };
     this.el.querySelector('.srp-filters').innerHTML = ['all', 'attention']
       .map(f => `<button class="pill${f === this.filter ? ' active' : ''}${f === 'attention' && counts.attention ? ' danger' : ''}" data-f="${f}">
@@ -153,7 +163,7 @@ export class SerpView {
 
     // Order is fixed at load (weakest first) so editing never reshuffles the list.
     let rows = this.rows.map((r, i) => ({ r, i }));
-    if (this.filter === 'attention') rows = rows.filter(({ r }) => r.title_truncated || r.desc_ai_thin);
+    if (this.filter === 'attention') rows = rows.filter(({ r }) => this._score(r) > 0);
 
     const bar = (px, limit, bad) => {
       const pct = Math.min(100, (px / limit) * 100);
@@ -169,18 +179,15 @@ export class SerpView {
         </div>
         <div class="srp-field">
           <label>${t("Title")} <span class="srp-chars">${t("{count} characters", { count: r.title_chars })}</span></label>
-          <input class="srp-in srp-title ${r.title_truncated ? 'bad' : ''}" value="${esc(r.title)}">
+          <input class="srp-in srp-title ${titleOutside(r) ? 'warn' : ''}" value="${esc(r.title)}">
           ${bar(r.title_px, r.title_limit_px, r.title_truncated)}
-          <div class="srp-note${r.title_truncated ? ' bad' : ''}">${r.title_truncated
-            ? t("Google may cut this title off. Shorten it so it shows in full.")
-            : t("Fits on Google.")}</div>
+          <div class="srp-note">${r.title_chars ? rangeNote(r.title_below_min, r.title_above_max) : t("No title found")}
+            ${r.title_truncated ? t("The title may be shortened at this preview width.") : ''}</div>
         </div>
         <div class="srp-field">
           <label>${t("Description")} <span class="srp-chars">${t("{count} characters", { count: r.desc_chars })}</span></label>
-          <textarea class="srp-in srp-desc ${r.desc_ai_thin ? 'warn' : ''}" rows="3">${esc(r.description)}</textarea>
-          <div class="srp-note${r.desc_ai_thin ? ' warn' : ''}">${r.desc_ai_thin
-            ? t("Too thin for AI. Add the key details (what the page offers, the main names and topics) so AI can understand and recommend it.")
-            : t("Good detail for AI. Google shows the first part; the full text still helps AI understand the page.")}</div>
+          <textarea class="srp-in srp-desc ${descriptionOutside(r) ? 'warn' : ''}" rows="3">${esc(r.description)}</textarea>
+          <div class="srp-note">${r.desc_chars ? rangeNote(r.desc_below_min, r.desc_above_max) : t("No meta description found for this page.")}</div>
         </div>
         <div class="srp-actions">
           <button class="srp-ai" type="button">${t("✨ Write with AI")}</button>
