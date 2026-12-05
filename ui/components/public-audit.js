@@ -6,7 +6,7 @@ import { t } from '../i18n.js';
 // zero install and zero config.
 
 import { authorizeCrawl, isFree } from '../edition.js';
-import { formatCrawlProgress, isPartialCrawl } from './crawl-console.js';
+import { canExtendAudit, formatCrawlProgress, isLimitReached, isPartialCrawl } from './crawl-console.js';
 
 const STACK_META = {
   wordpress: { icon: '🅆', color: '#21759b', label: 'WordPress' },
@@ -49,13 +49,14 @@ const gradeInfo = (score) => {
 };
 
 export class PublicAudit {
-  constructor(container, apiBase, { onAuditStarted, onOpenLatest, onResume } = {}) {
+  constructor(container, apiBase, { onAuditStarted, onOpenLatest, onResume, onExtend } = {}) {
     this.el = container;
     this.api = apiBase;
     this.onAuditStarted = onAuditStarted || (() => {});
     // Re-open the persisted latest audit (survives navigating away / restart).
     this.onOpenLatest = onOpenLatest || (() => {});
     this.onResume = onResume || (() => {});
+    this.onExtend = onExtend || (() => {});
     this.detection = null;
     this.preset = null;
     this._shell();
@@ -127,7 +128,10 @@ export class PublicAudit {
     if (!latest || latest.crawl_id == null) { this.latestEl.hidden = true; return; }
     this._latest = latest;
     const host = esc(latest.host || latest.url || t("your last audit"));
-    const partial = isPartialCrawl(latest) || latest.running;
+    const extendable = canExtendAudit(latest);
+    const limited = isLimitReached(latest);
+    const running = latest.running && !limited;
+    const partial = isPartialCrawl(latest) || running;
     const pages = formatCrawlProgress(latest);
     const when = latest.started_at ? this._ago(latest.started_at) : '';
     const g = partial ? null : gradeInfo(latest.health_score);
@@ -138,7 +142,7 @@ export class PublicAudit {
       ? `<div class="pa-latest-score" style="--g: var(${g.v})">${latest.health_score}</div>`
       : `<div class="pa-latest-ico">📄</div>`;
     this.latestEl.hidden = false;
-    this.latestEl.innerHTML = latest.running
+    this.latestEl.innerHTML = running
       ? `<div class="pa-latest-card pa-latest-live">
            <span class="pa-spin"></span>
            <div class="pa-latest-body"><b>${t("Auditing {host}…", { host })}</b>
@@ -149,11 +153,13 @@ export class PublicAudit {
               title="${partial ? t("Open saved pages") : t("Open this audit’s report")}">
            ${badge}
            <div class="pa-latest-body">
-             <b>${partial ? t("Interrupted audit") : t("Your latest audit")} · ${host}</b>
+             <b>${t(limited ? 'Page limit reached' : partial ? 'Interrupted audit' : 'Your latest audit')} · ${host}</b>
              <span class="pa-latest-meta">${esc(meta) || t("Read-only report")}</span>
            </div>
            <button class="pa-latest-open" type="button">${partial ? t("View saved pages") : t("View report →")}</button>
-           ${latest.resumable ? `<button class="btn btn-primary pa-latest-resume" type="button">${t("Resume audit")}</button>` : ''}
+           ${latest.resumable || extendable
+             ? `<button class="btn btn-primary pa-latest-resume" type="button">${t(extendable ? 'Continue audit' : 'Resume audit')}</button>`
+             : ''}
            <button class="pa-latest-del" type="button" title="${t("Delete this audit")}" aria-label="${t("Delete this audit")}">✕</button>
          </div>`;
     const openResult = () => this.onOpenLatest(latest.crawl_id, latest.url, partial);
@@ -164,8 +170,10 @@ export class PublicAudit {
     });
     const open = this.latestEl.querySelector('.pa-latest-open');
     if (open) open.addEventListener('click', openResult);
-    this.latestEl.querySelector('.pa-latest-resume')?.addEventListener('click', (event) =>
-      this.onResume(latest.crawl_id, latest.url, event.currentTarget));
+    this.latestEl.querySelector('.pa-latest-resume')?.addEventListener('click', (event) => {
+      if (extendable) this.onExtend(latest.crawl_id, latest);
+      else this.onResume(latest.crawl_id, latest.url, event.currentTarget);
+    });
     const del = this.latestEl.querySelector('.pa-latest-del');
     if (del) del.addEventListener('click', (e) => { e.stopPropagation(); this._deleteLatest(latest.crawl_id); });
   }

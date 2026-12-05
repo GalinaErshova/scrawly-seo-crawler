@@ -24,15 +24,24 @@ it are committed together. Page metadata is available in Site Explorer before
 site-wide checks and enrichment finish.
 
 After a restart, the user can explicitly resume the same audit. Discovered is
-the count of known queue entries and can grow during the crawl. Processed
-includes skipped or failed entries, while saved pages are the rows visible in
-Site Explorer. Previously completed pages keep their results. A request that
-had not been committed at interruption can run again.
+the number of known addresses and can grow during the crawl. Processed counts
+addresses the crawler tried or resolved, including failed requests. Addresses
+left in the queue when the page limit is reached are still pending. Saved pages
+are the results visible in Site Explorer. A request that had not been committed
+at interruption can run again.
+
+An audit stopped by its page limit can accept an additional page allowance and
+an optional same-site URL list. For older audits whose queue was discarded,
+the URL list supplies the missing work. The same audit ID and existing URL
+rows are kept. Scrawly excludes saved addresses when it builds the new queue.
+Checks that need the original page HTML run on the new batch. Findings and
+resources from earlier batches remain in the audit.
 
 Recovery data may contain original and rendered HTML even when report HTML
-storage is disabled. These local checkpoints are removed when the audit
-completes or is deleted. Existing report storage settings still apply to the
-finished report. Audits created before this feature lack a recovery queue.
+storage is disabled. Scrawly clears temporary page payloads when the batch
+finishes. Pending addresses are retained when the page limit is reached. The
+queue is removed when the audit completes or is deleted. Existing report
+storage settings still apply to the finished report.
 
 ## 2. Audit Rule Engine Contracts
 

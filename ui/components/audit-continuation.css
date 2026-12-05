@@ -1,0 +1,33 @@
+.audit-continuation {
+  width: min(34rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  padding: var(--space-3);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.audit-continuation::backdrop { background: rgb(0 0 0 / 48%); }
+.audit-continuation-form { display: grid; gap: var(--space-2); }
+.audit-continuation-form h2 { margin: 0 0 var(--space-1); }
+.audit-continuation-form p { margin: 0; color: var(--text-secondary); }
+.audit-continuation-form header > p + p { margin-top: var(--space-1); }
+.audit-continuation-field { display: grid; gap: var(--space-0-5); min-width: 0; }
+.audit-continuation-field > span { font-weight: var(--weight-semibold); }
+.audit-continuation-field small { color: var(--text-secondary); }
+.audit-continuation-field > input,
+.audit-continuation-field > textarea {
+  min-width: 0;
+  padding: var(--space-1);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-body);
+  color: inherit;
+  font: inherit;
+}
+.audit-continuation-field > textarea { resize: vertical; }
+.audit-continuation-limit > input { width: 10ch; }
+.audit-continuation-form .audit-continuation-error { color: var(--color-critical); }
+.audit-continuation-form footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); }

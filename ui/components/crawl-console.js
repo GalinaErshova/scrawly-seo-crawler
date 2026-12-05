@@ -19,22 +19,36 @@ const pathOf = (u) => { try { const x = new URL(u); return (x.pathname + x.searc
 
 export function formatCrawlProgress(status) {
   if (status.discovered == null) return t("{count} pages", { count: status.url_count ?? 0 });
-  return t("{processed} processed · {discovered} discovered", {
-    processed: status.processed ?? status.crawled ?? status.url_count ?? 0,
-    discovered: status.discovered,
-  });
+  const progress = isLimitReached(status)
+    ? t('{saved} saved · {discovered} discovered', {
+      saved: status.url_count ?? 0, discovered: status.discovered,
+    })
+    : t("{processed} processed · {discovered} discovered", {
+      processed: status.processed ?? status.crawled ?? status.url_count ?? 0,
+      discovered: status.discovered,
+    });
+  return status.pending ? `${progress} · ${t('Queued URLs: {count}', { count: status.pending })}` : progress;
+}
+
+export function canExtendAudit(status) {
+  return status?.extendable ?? status?.phase === 'limited';
+}
+
+export function isLimitReached(status) {
+  return status?.limit_reached ?? status?.phase === 'limited';
 }
 
 export function isPartialCrawl(status) {
-  return Boolean(status?.resumable || (status?.phase
+  return Boolean(isLimitReached(status) || status?.resumable || (status?.phase
     && !['legacy', 'complete'].includes(status.phase)));
 }
 
 export class CrawlConsole {
-  constructor(apiBase, { onView, onResume, onStopped } = {}) {
+  constructor(apiBase, { onView, onResume, onExtend, onStopped } = {}) {
     this.apiBase = apiBase;
     this.onView = onView || (() => {});
     this.onResume = onResume || (() => {});
+    this.onExtend = onExtend || (() => {});
     this.onStopped = onStopped || (() => {});
     this.crawlId = null;
     this.timer = null;
@@ -98,7 +112,10 @@ export class CrawlConsole {
     $('.cc-close').addEventListener('click', () => this.hide());
     $('.cc-pill').addEventListener('click', () => this._setMin(false));
     $('.cc-view').addEventListener('click', () => { this.onView(this.crawlId, this.partial); this.hide(); });
-    $('.cc-resume').addEventListener('click', (e) => this.onResume(this.crawlId, e.currentTarget));
+    $('.cc-resume').addEventListener('click', (e) => {
+      if (canExtendAudit(this.status)) this.onExtend(this.crawlId, this.status);
+      else this.onResume(this.crawlId, e.currentTarget);
+    });
   }
 
   start(crawlId, onComplete) {
@@ -140,6 +157,7 @@ export class CrawlConsole {
       const s = await response.json();
       if (token !== this._pollToken) return;
       this._render(s);
+      if (s.phase === 'limited') { this.done = true; this._renderLimited(); return; }
       const done = s.phase === 'complete' || s.status === 'Complete' || s.progress >= 100;
       const failed = s.phase === 'failed' || (s.status || '').startsWith('Failed');
       if (done && !this.done) { this.done = true; this._renderDone(); return; }
@@ -156,6 +174,7 @@ export class CrawlConsole {
   }
 
   _render(s) {
+    this.status = s;
     const el = this.el, $ = (q) => el.querySelector(q);
     const pct = Math.max(0, Math.min(100, s.progress || 0));
     $('.cc-bar-fill').style.width = pct + '%';
@@ -166,6 +185,7 @@ export class CrawlConsole {
       crawl: 'Finding and crawling pages', enrich: 'Adding Google data',
       store: 'Saving results', audit: 'Checking your pages',
       complete: 'Complete', failed: 'Crawl stopped', interrupted: 'Crawl interrupted',
+      limited: 'Page limit reached',
       agentic: 'Checking AI-agent readiness…',
     }[s.phase] || (s.status === 'Unknown' ? 'Waiting…' : (s.status || ''));
     $('.cc-phase-label').textContent = t(phaseLabel);
@@ -174,9 +194,9 @@ export class CrawlConsole {
     const set = (k, v) => { const n = el.querySelector(`[data-k="${k}"]`); if (n) n.textContent = v; };
     set('processed', s.processed ?? s.crawled ?? 0);
     set('discovered', s.discovered ?? 0);
-    set('queue', s.queue ?? 0);
+    set('queue', s.pending ?? s.queue ?? 0);
     set('pps', s.pages_per_sec ?? 0);
-    this._setActions((s.url_count ?? s.crawled ?? 0) > 0, s.resumable === true);
+    this._setActions((s.url_count ?? s.crawled ?? 0) > 0, s.resumable === true, canExtendAudit(s));
 
     // Status tally chips
     const tally = s.status_tally || {};
@@ -211,19 +231,27 @@ export class CrawlConsole {
     el.querySelector('.cc-phase-label').textContent = t("Complete");
     el.querySelector('.cc-pill-label').textContent = t("Complete");
     this.partial = false;
-    this._setActions(true, false);
+    this._setActions(true, false, canExtendAudit(this.status));
     this._setMin(false);
     toast.show(t("Crawl complete. Your results are ready."), 'success');
     if (this._onComplete) { const cb = this._onComplete; this._onComplete = null; cb(this.crawlId); }
   }
 
-  _setActions(view, resume) {
+  _setActions(view, resume, extend = false) {
     const actions = this.el.querySelector('.cc-actions');
     const viewButton = actions.querySelector('.cc-view');
     viewButton.textContent = this.partial ? t("View saved pages") : t("View results →");
     viewButton.hidden = !view;
-    actions.querySelector('.cc-resume').hidden = !resume;
-    actions.hidden = !view && !resume;
+    const continueButton = actions.querySelector('.cc-resume');
+    continueButton.textContent = t(extend ? 'Continue audit' : 'Resume audit');
+    continueButton.hidden = !resume && !extend;
+    actions.hidden = !view && !resume && !extend;
+  }
+
+  _renderLimited() {
+    this.el.querySelector('.cc-pill-label').textContent = t('Page limit reached');
+    this.onStopped(this.crawlId);
+    toast.show(t('Page limit reached. You can continue this audit.'), 'info');
   }
 
   _renderStopped(s) {

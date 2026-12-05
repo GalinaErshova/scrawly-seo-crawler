@@ -119,7 +119,7 @@ def _run_single_url(args: tuple[str, CrawlContext, list[tuple[str, Any, Callable
             log.warning("check_failed", check_id=check_id, url=url, error=str(e))
     return results
 
-def run_audit(site: SiteContext) -> list[Finding]:
+def run_audit(site: SiteContext, *, include_site_checks: bool = True) -> list[Finding]:
     # Ensure every check is registered regardless of entry point. Idempotent.
     from sentinelseo.checks import load_all_checks
 
@@ -143,7 +143,8 @@ def run_audit(site: SiteContext) -> list[Finding]:
             findings.extend(results)
 
     # PASS 2 - site-level checks
-    for site_check_id, (_site_spec, site_fn) in get_site_level_checks().items():
+    site_checks = get_site_level_checks() if include_site_checks else {}
+    for site_check_id, (_site_spec, site_fn) in site_checks.items():
         try:
             for f_site in site_fn(site):
                 findings.append(f_site)

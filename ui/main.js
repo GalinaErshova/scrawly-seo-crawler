@@ -8,7 +8,8 @@ import { PROJECT } from './components/help-rail.js';
 import { esc } from './components/escape.js';
 import { Wizard } from './components/wizard.js';
 import { ClientWizard } from './components/client-wizard.js';
-import { CrawlConsole, formatCrawlProgress, isPartialCrawl } from './components/crawl-console.js';
+import { CrawlConsole, canExtendAudit, formatCrawlProgress, isLimitReached, isPartialCrawl } from './components/crawl-console.js';
+import { openAuditContinuation } from './components/audit-continuation.js';
 import { ConfigPanel } from './components/config-panel.js';
 import { Explorer } from './components/explorer.js';
 import { SiteGraph } from './components/site-graph.js';
@@ -347,6 +348,7 @@ const crawlConsole = new CrawlConsole(API_BASE, {
     switchProjectView(partial ? 'view-explorer' : 'view-dashboard');
   },
   onResume: resumeCrawl,
+  onExtend: extendCrawl,
   onStopped: (crawlId) => {
     if (currentCrawlId === crawlId) loadCrawlData(crawlId);
     refreshCrawlLists();
@@ -418,6 +420,10 @@ const publicAudit = new PublicAudit(
       crawlsById[crawlId] = { id: crawlId, base_url: targetUrl, public: true };
       resumeCrawl(crawlId, button);
     },
+    onExtend: (crawlId, latest) => {
+      crawlsById[crawlId] = { id: crawlId, base_url: latest.url, public: true };
+      extendCrawl(crawlId, latest);
+    },
   }
 );
 window.publicAudit = publicAudit; // reachable for verification
@@ -440,19 +446,23 @@ function refreshCrawlLists() {
 }
 
 const resumingCrawls = new Set();
-async function resumeCrawl(crawlId, button) {
-  if (resumingCrawls.has(crawlId)) return;
+async function scheduleCrawlContinuation(crawlId, action, payload) {
+  if (resumingCrawls.has(crawlId)) throw new Error(translate('This audit cannot resume right now.'));
   resumingCrawls.add(crawlId);
-  button.disabled = true;
   try {
     const authz = await authorizeCrawl();
     if (authz.allowed === false) throw new Error(authz.message || translate('This audit cannot resume right now.'));
     const headers = authz.token ? { 'X-Scrawly-Authz': authz.token } : {};
-    const response = await fetch(`${API_BASE}/audit/resume/${crawlId}`, { method: 'POST', headers });
+    const options = { method: 'POST', headers };
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(payload);
+    }
+    const response = await fetch(`${API_BASE}/audit/${action}/${crawlId}`, options);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.crawl_id !== crawlId) {
-      throw new Error((typeof data.detail === 'string' ? data.detail : data.detail?.message)
-        || translate('Could not resume the audit.'));
+      const detail = typeof data.detail === 'string' ? data.detail : data.detail?.message;
+      throw new Error(translate(detail || (payload ? 'Could not continue the audit.' : 'Could not resume the audit.')));
     }
     crawlConsole.start(crawlId, (id) => {
       onCrawlFinished();
@@ -461,12 +471,25 @@ async function resumeCrawl(crawlId, button) {
     });
     if (currentCrawlId === crawlId) loadCrawlData(crawlId);
     refreshCrawlLists();
+  } finally {
+    resumingCrawls.delete(crawlId);
+  }
+}
+
+async function resumeCrawl(crawlId, button) {
+  if (resumingCrawls.has(crawlId)) return;
+  button.disabled = true;
+  try {
+    await scheduleCrawlContinuation(crawlId, 'resume');
   } catch (error) {
     toast.show(error.message, 'error');
   } finally {
-    resumingCrawls.delete(crawlId);
     button.disabled = false;
   }
+}
+
+function extendCrawl(crawlId, status) {
+  openAuditContinuation(status, (payload) => scheduleCrawlContinuation(crawlId, 'extend', payload));
 }
 
 const wizard = new Wizard(
@@ -582,14 +605,18 @@ async function loadHome() {
 
       const date = _fmtDate(c.started_at);
       const partial = isPartialCrawl(c);
+      const extendable = canExtendAudit(c);
+      const phase = isLimitReached(c) ? 'Page limit reached' : c.resumable ? 'Interrupted' : '';
       card.innerHTML = `
         <div>
           <h3>${esc(c.client_name || translate('Unknown'))} <span style="color: var(--text-secondary); font-weight: 400;">· ${translate('Audit #{number}', { number: c.id })}</span></h3>
-          <p style="margin: 0; color: var(--text-secondary);">${esc(c.base_url || '')} • ${esc(date)} • ${esc(formatCrawlProgress(c))}${c.resumable ? ' • ' + translate('Interrupted') : ''}</p>
+          <p style="margin: 0; color: var(--text-secondary);">${esc(c.base_url || '')} • ${esc(date)} • ${esc(formatCrawlProgress(c))}${phase ? ' • ' + translate(phase) : ''}</p>
         </div>
         <div class="flex gap-1" style="align-items:center;">
           <button class="btn btn-secondary js-open">${translate(partial ? 'View saved pages' : 'Open Project')}</button>
-          ${c.resumable ? `<button class="btn btn-primary js-resume" type="button">${translate("Resume audit")}</button>` : ''}
+          ${c.resumable || extendable
+            ? `<button class="btn btn-primary js-resume" type="button">${translate(extendable ? 'Continue audit' : 'Resume audit')}</button>`
+            : ''}
           <button class="btn btn-ghost js-delete" title="${esc(translate('Delete this audit and all its data'))}"
                   aria-label="${esc(translate('Delete audit {number}', { number: c.id }))}">${translate('Delete')}</button>
         </div>
@@ -598,8 +625,10 @@ async function loadHome() {
         loadCrawlData(c.id);
         switchProjectView(partial ? 'view-explorer' : 'view-dashboard');
       });
-      card.querySelector('.js-resume')?.addEventListener('click', (event) =>
-        resumeCrawl(c.id, event.currentTarget));
+      card.querySelector('.js-resume')?.addEventListener('click', (event) => {
+        if (extendable) extendCrawl(c.id, c);
+        else resumeCrawl(c.id, event.currentTarget);
+      });
       card.querySelector('.js-delete').addEventListener('click', () =>
         deleteAudit(c, card));
       list.appendChild(card);
@@ -712,14 +741,18 @@ async function refreshSavedPageStatus(crawlId, seq) {
   if (seq !== _loadSeq) return;
   const notice = document.getElementById('explorer-crawl-status');
   const partial = isPartialCrawl(status);
-  notice.hidden = !partial;
-  if (!partial) return;
+  const extendable = canExtendAudit(status);
+  notice.hidden = !partial && !extendable;
+  if (!partial && !extendable) return;
   const stopped = ['failed', 'interrupted'].includes(status.phase);
+  const phase = isLimitReached(status) ? 'Page limit reached'
+    : stopped || status.resumable ? 'Audit interrupted' : status.phase === 'complete' ? 'Complete' : 'Audit in progress';
   notice.querySelector('span').textContent =
-    `${stopped || status.resumable ? translate('Audit interrupted') : translate('Audit in progress')} · ${formatCrawlProgress(status)}`;
+    `${translate(phase)} · ${formatCrawlProgress(status)}`;
   const button = notice.querySelector('button');
-  button.hidden = !status.resumable;
-  button.onclick = () => resumeCrawl(crawlId, button);
+  button.textContent = translate(extendable ? 'Continue audit' : 'Resume audit');
+  button.hidden = !status.resumable && !extendable;
+  button.onclick = () => extendable ? extendCrawl(crawlId, status) : resumeCrawl(crawlId, button);
 }
 
 async function fetchUrls(crawlId, seq = _loadSeq) {

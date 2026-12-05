@@ -4,6 +4,7 @@ import json
 import os
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -21,8 +22,13 @@ from sentinelseo.audit.runner import run_audit
 from sentinelseo.checks import load_all_checks
 from sentinelseo.checks.registry import CrawlContext
 from sentinelseo.checks.site_level.registry import get_site_level_checks
-from sentinelseo.crawl.fetcher import Crawler
-from sentinelseo.crawl.models import AIAccessMatrix, UrlRenderDiffRow, URLRow
+from sentinelseo.crawl.fetcher import Crawler, normalize_url
+from sentinelseo.crawl.models import (
+    AIAccessMatrix,
+    ResourceRef,
+    UrlRenderDiffRow,
+    URLRow,
+)
 from sentinelseo.db.migrate import run_migrations
 from sentinelseo.db.models import (
     URL,
@@ -332,14 +338,57 @@ def _crawl_progress(crawl: Crawl) -> dict[str, Any]:
             ("starting" if live else "interrupted") if crawl.run_state == "running"
             else crawl.run_state or ("complete" if crawl.url_count else "legacy")
         )
+    discovered = crawl.discovered_count or 0
+    processed = crawl.processed_count or 0
+    pending = max(0, discovered - processed) if phase not in ("complete", "legacy") else 0
+    limit_reached = phase == "limited" or (phase == "complete" and _legacy_limited_crawl(crawl))
+    extended = phase == "complete" and bool((crawl.config or {}).get("_extension_pages"))
     return {
         "phase": phase,
         "resumable": bool(crawl.target_url) and phase in ("interrupted", "failed"),
-        "discovered": crawl.discovered_count or 0,
-        "processed": crawl.processed_count or 0,
+        "extendable": bool(crawl.target_url) and (limit_reached or extended),
+        "limit_reached": limit_reached,
+        "pending": pending,
+        "discovered": discovered,
+        "processed": processed,
         "crawled": crawl.completed_count if crawl.completed_count is not None else crawl.url_count,
         "url_count": crawl.url_count or 0,
     }
+
+
+def _legacy_limited_crawl(crawl: Crawl) -> bool:
+    config = crawl.config or {}
+    collected = crawl.completed_count or 0
+    page_limit = config.get("max_pages", 500)
+    return (
+        crawl.run_state == "complete"
+        and not config.get("_durable_page_limit")
+        and isinstance(page_limit, int) and page_limit > 0
+        and collected >= page_limit
+        and (crawl.discovered_count or 0) > collected
+    )
+
+
+def _saved_crawl_addresses(db: Session, crawl_id: int) -> set[str]:
+    addresses: set[str] = set()
+    for address, chain in db.query(URL.address, URL.redirect_chain).filter(URL.crawl_id == crawl_id):
+        addresses.add(normalize_url(address))
+        addresses.update(normalize_url(alias) for alias in (chain or []))
+    return addresses
+
+
+def _http_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None):
+            return None
+        return (
+            parts.scheme, parts.hostname,
+            parts.port or (443 if parts.scheme == "https" else 80),
+        )
+    except ValueError:
+        return None
 
 def _client_public(c: Client) -> dict[str, Any]:
     """Serialize a Client for the UI. Never returns the raw connection key —
@@ -494,7 +543,7 @@ def delete_client(client_id: int) -> dict[str, Any]:
 
 def _crawl_in_progress(crawl_id: int) -> bool:
     task = active_tasks.get(_task_key(crawl_id))
-    return task is not None and task.get("phase") not in ("failed", "complete")
+    return task is not None and task.get("phase") not in ("failed", "complete", "limited")
 
 
 def _purge_crawl(db: Any, crawl_id: int) -> dict[str, int]:
@@ -995,6 +1044,54 @@ def _crawl_page_values(
     }
 
 
+def _persist_crawl_resources(
+    db: Session, crawl_id: int, resources: list[ResourceRef], extending: bool,
+) -> None:
+    current = db.query(Resource).filter_by(crawl_id=crawl_id)
+    if extending:
+        old = {(row.url, row.type): row for row in current}
+    else:
+        old = {}
+        current.delete(synchronize_session=False)
+    for resource in resources:
+        row = old.get((resource.url, resource.type))
+        if row is not None:
+            row.ref_count += resource.ref_count
+            continue
+        db.add(Resource(
+            crawl_id=crawl_id, url=resource.url, type=resource.type,
+            status=resource.status, content_type=resource.content_type,
+            size=resource.size, ref_count=resource.ref_count,
+        ))
+
+
+async def _save_agentic_audit(
+    db: Session, crawl: Crawl | None, target_url: str, config: dict[str, Any], js_render: bool,
+) -> None:
+    from sentinelseo.agentic import run_agentic_audit
+
+    playwright = browser = None
+    try:
+        if js_render:
+            from playwright.async_api import async_playwright
+
+            from sentinelseo.crawl.browser import launch_chromium
+
+            playwright = await async_playwright().start()
+            browser = await launch_chromium(playwright, headless=True)
+        report = await run_agentic_audit(
+            target_url, browser=browser, stack=str(config.get("stack") or ""),
+        )
+        if crawl is not None:
+            crawl.agentic_report = report.to_dict()
+            db.commit()
+    finally:
+        if browser is not None:
+            await browser.close()
+        if playwright is not None:
+            await playwright.stop()
+
+
 async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                    owner: str = "") -> None:
     # Bind this background crawl's DB writes to the owning workspace explicitly,
@@ -1011,7 +1108,9 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
     render_sample = config.get("render_sample", 0)
     include_patterns = config.get("include_patterns", "")
     exclude_patterns = config.get("exclude_patterns", "")
-    max_pages = config.get("max_pages", 500)
+    extension_pages = config.get("_extension_pages")
+    extending = extension_pages is not None
+    max_pages = int(extension_pages) if extension_pages is not None else config.get("max_pages", 500)
 
     db = None
     try:
@@ -1054,7 +1153,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
             crawl_amp=config.get("crawl_amp", False),
             crawl_pagination=config.get("crawl_pagination", False),
             extract_pdf=config.get("extract_pdf", True),
-            list_mode=config.get("list_mode", False),
+            list_mode=(config.get("list_mode", False) or config.get("_extension_list_mode", False)),
             list_urls=_parse_url_list(config.get("list_urls", "")),
             form_auth=config.get("form_auth", False),
             render_timeout_s=config.get("render_timeout_s", 15),
@@ -1092,6 +1191,10 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
 
         checkpoints = CheckpointStore(crawl_id, save_partial)
         resolved_target, ai_access, depths, pending, completed = checkpoints.restore()
+        skipped: set[str] | None = None
+        if extending:
+            with SessionLocal() as previous_db:
+                skipped = _saved_crawl_addresses(previous_db, crawl_id)
         if ai_access is not None:
             crawler.ai_access = AIAccessMatrix(matrix=ai_access)
 
@@ -1105,7 +1208,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
         urls, diffs, images, sds = await crawler.crawl_site(
             target_url, checkpoint=checkpoint, pending=pending if resolved_target else None,
             completed=completed, visited=set(depths), visited_depths=depths,
-            resolved_start_url=resolved_target,
+            resolved_start_url=resolved_target, skip_addresses=skipped,
         )
         active_tasks[_task_key(crawl_id)].update(phase="enrich", active=[])
 
@@ -1119,7 +1222,6 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
 
         # Normalize internal links (drop fragments/tracking params) so they line
         # up with the crawled page addresses for graph edges + link counts.
-        from sentinelseo.crawl.fetcher import normalize_url
         for u in urls:
             u.internal_links = list(
                 dict.fromkeys(normalize_url(link) for link in (u.internal_links or []))
@@ -1218,7 +1320,7 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
         # Semantic similarity / low relevance (Pattern J) — needs an embeddings
         # provider; silently skipped when none is configured.
         embed_report: dict[str, Any] = {}
-        if config.get("embeddings_enrich"):
+        if config.get("embeddings_enrich") and not extending:
             from sentinelseo.ai import embeddings as _emb
 
             if _emb.is_configured():
@@ -1279,42 +1381,21 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
         # so this is a fixed ~25 requests whether the crawl found 6 pages or
         # 100,000. Deliberately additive: a failure here must never fail the
         # audit, so the whole block degrades to "no agentic data".
-        active_tasks[_task_key(crawl_id)].update(
-            status="Checking agentic readiness...", progress=72, phase="agentic")
-        try:
-            from sentinelseo.agentic import run_agentic_audit
-            _pw = None
-            _agentic_browser = None
+        # A further page batch keeps the previously saved origin report.
+        if not extending:
+            active_tasks[_task_key(crawl_id)].update(
+                status="Checking agentic readiness...", progress=72, phase="agentic")
             try:
-                if js_render:
-                    from playwright.async_api import async_playwright
-                    _pw = await async_playwright().start()
-                    from sentinelseo.crawl.browser import launch_chromium
-                    _agentic_browser = await launch_chromium(_pw, headless=True)
-                agentic_rep = await run_agentic_audit(
-                    target_url,
-                    browser=_agentic_browser,
-                    stack=str(config.get("stack") or ""),
-                )
-                if crawl_record:
-                    crawl_record.agentic_report = agentic_rep.to_dict()
-                    db.commit()
-            finally:
-                if _agentic_browser is not None:
-                    await _agentic_browser.close()
-                if _pw is not None:
-                    await _pw.stop()
-        except Exception as exc:
-            # Surface it rather than swallowing: a silently missing section is
-            # indistinguishable from a site that simply scored zero.
-            active_tasks[_task_key(crawl_id)]["agentic_error"] = type(exc).__name__
+                await _save_agentic_audit(db, crawl_record, target_url, config, js_render)
+            except Exception as exc:
+                # Surface it rather than silently showing a zero score.
+                active_tasks[_task_key(crawl_id)]["agentic_error"] = type(exc).__name__
 
         stored_pages = {entry.address: entry for entry in db.query(URL).filter_by(crawl_id=crawl_id)}
-        visible_count = 0
+        visible_count = len(stored_pages) if extending else 0
         for u in urls:
             if _hide_crawl_page(u, config):
                 continue
-            visible_count += 1
             values = _crawl_page_values(crawl_id, u, config, render_by_url.get(u.address, []))
             values.update(
                 custom_data=custom_by_url.get(u.address),
@@ -1325,6 +1406,8 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                 spelling=spelling_by_url.get(u.address) or None,
             )
             existing = stored_pages.get(u.address)
+            if not extending or existing is None:
+                visible_count += 1
             if existing is None:
                 db.add(URL(**values))
             else:
@@ -1332,21 +1415,17 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                     setattr(existing, field, value)
         if crawl_record is not None:
             crawl_record.url_count = visible_count
-        db.query(Resource).filter_by(crawl_id=crawl_id).delete(synchronize_session=False)
-        # Persist the swept sub-resources (CSS/JS/media) for the Resources view.
-        for r in getattr(crawler, "resources", []) or []:
-            db.add(Resource(
-                crawl_id=crawl_id, url=r.url, type=r.type, status=r.status,
-                content_type=r.content_type, size=r.size,
-                ref_count=getattr(r, "ref_count", 0),
-            ))
         db.commit()
 
         active_tasks[_task_key(crawl_id)].update(status="Running Audit Engine...", progress=80, phase="audit")
 
-        robots_txt, probe, sitemap_files, llms = await _enrich_site(
-            target_url, urls, crawler
-        )
+        if extending:
+            robots_txt = ""
+            probe: dict[str, Any] = {}
+            sitemap_files: dict[str, tuple[int, int]] = {}
+            llms: dict[str, Any] = {"status": 404, "content": "", "links": [], "has_h1": False}
+        else:
+            robots_txt, probe, sitemap_files, llms = await _enrich_site(target_url, urls, crawler)
 
         pages: dict[str, CrawlContext] = {}
         for u in urls:
@@ -1378,7 +1457,10 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
             config=config,
         )
 
-        findings = await asyncio.to_thread(run_audit, site)
+        if extending:
+            findings = await asyncio.to_thread(run_audit, site, include_site_checks=False)
+        else:
+            findings = await asyncio.to_thread(run_audit, site)
 
         _db_urls = db.query(URL).filter(URL.crawl_id == crawl_id).all()
         url_map = {u.address: u.id for u in _db_urls}
@@ -1401,6 +1483,10 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                 if order.get(finding.severity, 0) > order.get(existing.severity, 0):
                     existing.severity = finding.severity
 
+        old_issues = (
+            {issue.check_id: issue for issue in db.query(Issue).filter_by(crawl_id=crawl_id)}
+            if extending else {}
+        )
         for finding in grouped.values():
             affected_url_ids = [
                 url_map[a] for a in finding.affected_urls if a in url_map
@@ -1409,6 +1495,16 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                 i in _indexable_ids for i in affected_url_ids
             ):
                 continue   # every affected page is non-indexable → skip the issue
+            old_issue = old_issues.get(finding.check_id)
+            if old_issue is not None:
+                new_ids = set(affected_url_ids) - set(old_issue.affected_url_ids)
+                if new_ids:
+                    old_issue.affected_url_ids = sorted(set(old_issue.affected_url_ids) | new_ids)
+                    if old_issue.status == "fixed":
+                        old_issue.status = "open"
+                if order.get(finding.severity, 0) > order.get(old_issue.severity, 0):
+                    old_issue.severity = finding.severity
+                continue
             db.add(Issue(
                 crawl_id=crawl_id,
                 check_id=finding.check_id,
@@ -1419,13 +1515,26 @@ async def do_audit(crawl_id: int, target_url: str, config: dict[str, Any],
                 why_it_matters=finding.why_it_matters,
                 recommended_fix=finding.recommended_fix,
             ))
+        _persist_crawl_resources(db, crawl_id, getattr(crawler, "resources", []) or [], extending)
+        frontier = db.query(CrawlCheckpoint).filter_by(crawl_id=crawl_id)
+        limited = frontier.filter_by(processed=False).first() is not None
+        final_phase = "limited" if limited else "complete"
         if crawl_record is not None:
-            crawl_record.run_state = "complete"
+            crawl_record.run_state = final_phase
             crawl_record.checkpoint_ai_access = None
-        db.query(CrawlCheckpoint).filter_by(crawl_id=crawl_id).delete(synchronize_session=False)
+            crawl_record.config = {**crawl_record.config, "_durable_page_limit": True}
+        if limited:
+            # Keep requested addresses and the pending frontier, but compact raw
+            # page results once their projections and findings are durable.
+            frontier.filter_by(processed=True).update(
+                {CrawlCheckpoint.result: None}, synchronize_session=False,
+            )
+        else:
+            frontier.delete(synchronize_session=False)
         db.commit()
 
-        active_tasks[_task_key(crawl_id)].update(status="Complete", progress=100, phase="complete")
+        status = "Page limit reached" if limited else "Complete"
+        active_tasks[_task_key(crawl_id)].update(status=status, progress=100, phase=final_phase)
     except Exception as e:
         if db is not None:
             db.rollback()
@@ -1891,7 +2000,7 @@ def public_latest() -> dict[str, Any]:
         except Exception:
             pass
         progress = _crawl_progress(crawl)
-        running = progress["phase"] not in ("complete", "interrupted", "failed", "legacy")
+        running = progress["phase"] not in ("complete", "interrupted", "failed", "legacy", "limited")
         return {
             "crawl_id": crawl.id,
             "url": target,
@@ -2064,6 +2173,75 @@ async def resume_audit(
     return {"crawl_id": crawl_id, "message": "Audit resumed"}
 
 
+@app.post("/api/audit/extend/{crawl_id}")
+async def extend_audit(
+    crawl_id: int, data: dict[str, Any], background_tasks: BackgroundTasks, request: Request,
+) -> dict[str, Any]:
+    owner = _crawl_owner(_require_crawl_authz(request))
+    set_current_owner(owner)
+    additional_pages = data.get("additional_pages")
+    ceiling = PUBLIC_AUDIT_MAX_PAGES_FREE if edition.is_free() else 500
+    if type(additional_pages) is not int or not 1 <= additional_pages <= ceiling:
+        raise HTTPException(status_code=422, detail="Invalid additional page limit")
+    urls = data.get("urls", [])
+    if (not isinstance(urls, list) or len(urls) > PUBLIC_AUDIT_MAX_PAGES_FREE
+            or not all(isinstance(url, str) for url in urls)):
+        raise HTTPException(status_code=422, detail="URLs must be an array of addresses")
+    with SessionLocal() as db:
+        crawl = db.get(Crawl, crawl_id)
+        if crawl is None:
+            raise HTTPException(status_code=404, detail="Audit not found")
+        progress = _crawl_progress(crawl)
+        if not progress["extendable"] or not crawl.target_url or _crawl_in_progress(crawl_id):
+            raise HTTPException(status_code=409, detail="This audit cannot be extended")
+
+        target = crawl.target_url
+        origins = {
+            origin for url in (target, crawl.resolved_target)
+            if url and (origin := _http_origin(url)) is not None
+        }
+        existing = _saved_crawl_addresses(db, crawl_id)
+        existing.update(address for (address,) in db.query(CrawlCheckpoint.address).filter_by(
+            crawl_id=crawl_id,
+        ))
+        queued: list[CrawlCheckpoint] = []
+        excluded = 0
+        for value in urls:
+            url = value.strip()
+            if _http_origin(url) not in origins:
+                excluded += 1
+                continue
+            address = normalize_url(url)
+            if address in existing:
+                excluded += 1
+                continue
+            existing.add(address)
+            queued.append(CrawlCheckpoint(crawl_id=crawl_id, address=address, depth=0))
+        if not queued and not progress["pending"]:
+            raise HTTPException(status_code=400, detail="No new URLs from this site were found")
+
+        legacy = _legacy_limited_crawl(crawl)
+        if legacy:
+            # Old versions counted URLs drained at the cap as processed and
+            # removed the frontier. Restart the counters from actual page results.
+            crawl.processed_count = crawl.completed_count or crawl.url_count or 0
+            crawl.discovered_count = crawl.processed_count
+        crawl.discovered_count = (crawl.discovered_count or 0) + len(queued)
+        crawl.resolved_target = crawl.resolved_target or target
+        config = {
+            **crawl.config,
+            "_extension_pages": additional_pages,
+            "_extension_list_mode": legacy or crawl.config.get("_extension_list_mode", False),
+        }
+        crawl.config = config
+        crawl.run_state = "running"
+        db.add_all(queued)
+        db.commit()
+    active_tasks[_task_key(crawl_id)] = {"status": "Extending...", "progress": 0, "phase": "starting"}
+    background_tasks.add_task(_run_crawl_task, crawl_id, target, config, owner)
+    return {"crawl_id": crawl_id, "queued": len(queued), "excluded": excluded}
+
+
 @app.get("/api/audit/status/{crawl_id}")
 def get_audit_status(crawl_id: int) -> dict[str, Any]:
     import time as _time
@@ -2073,10 +2251,13 @@ def get_audit_status(crawl_id: int) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Audit not found")
         durable = _crawl_progress(crawl)
     phase = durable["phase"]
-    labels = {"interrupted": "Interrupted", "complete": "Complete", "failed": "Failed"}
+    labels = {
+        "interrupted": "Interrupted", "complete": "Complete", "failed": "Failed",
+        "limited": "Page limit reached",
+    }
     status: dict[str, Any] = {
         "status": labels.get(phase, "Unknown"),
-        "progress": 100 if phase == "complete" else 0,
+        "progress": 100 if phase in ("complete", "limited") else 0,
     }
     status.update(active_tasks.get(_task_key(crawl_id), {}))
     status.update(durable)

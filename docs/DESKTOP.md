@@ -69,6 +69,19 @@ Choose **Settings → Language → Русский** for the Russian interface. C
 and reloads the interface. Crawled content, generated report files and free-text
 results from the audit engine or an AI provider keep their original language.
 
+### Continue after reaching the page limit
+
+Open the existing audit and choose **Continue audit**. Enter how many more pages
+to crawl. If the audit already has a saved queue, you can continue with that
+queue alone. You can also paste one URL per line or select local XML sitemap
+files that contain page URLs. For a sitemap index, select its child sitemap
+files. Older capped audits need an imported list because they no longer have
+their original queue.
+
+Scrawly skips the addresses already saved in that audit. Results are added
+under the same audit ID. Earlier findings are retained. Checks that need the
+original page content run on the new batch.
+
 ## 3. Updates
 
 Every time Scrawly opens it checks GitHub for a new version. When there is one, it updates

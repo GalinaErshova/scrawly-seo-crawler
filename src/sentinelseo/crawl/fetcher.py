@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Pattern, Set
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
-from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import BrowserContext, Page, Route, async_playwright
 from protego import Protego
 from tenacity import (
     retry,
@@ -335,6 +335,7 @@ class Crawler:
         self.telemetry: Dict[str, Any] = {}
         # URLs abandoned for blowing the per-URL time budget (reported, not hidden).
         self.timed_out_urls: List[str] = []
+        self._skip_page_requests: set[str] | None = None
 
         self.mobile_ua = "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/W.X.Y.Z Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"  # noqa: E501
         self.mobile_viewport = {"width": 412, "height": 915}
@@ -587,12 +588,32 @@ class Crawler:
         retry_error_callback=_last_result,
     )
     async def fetch_raw(
-        self, client: httpx.AsyncClient, url: str, ua: Optional[str] = None
+        self, client: httpx.AsyncClient, url: str, ua: Optional[str] = None,
+        *, guard_page_redirects: bool = False,
     ) -> Optional[httpx.Response]:
         try:
             h = dict(self.custom_headers)  # SF Config > HTTP Header (Accept-Language, etc.)
             if ua:
                 h["User-Agent"] = ua
+            if guard_page_redirects:
+                # HTTPX prepares each redirect request (including cookie and
+                # header scoping). Inspect its destination before sending it.
+                next_request = client.build_request(
+                    "GET", url, headers=h, timeout=self.response_timeout_s,
+                )
+                origin = (next_request.url.scheme, next_request.url.netloc)
+                history: list[httpx.Response] = []
+                for _ in range(self.max_redirects + 1):
+                    if (normalize_url(str(next_request.url)) in (self._skip_page_requests or ())
+                            or (next_request.url.scheme, next_request.url.netloc) != origin):
+                        return None
+                    response = await client.send(next_request, follow_redirects=False)
+                    if response.next_request is None:
+                        response.history = history
+                        return response
+                    history.append(response)
+                    next_request = response.next_request
+                return None
             response = await client.get(
                 url, timeout=self.response_timeout_s, follow_redirects=True, headers=h
             )
@@ -684,6 +705,22 @@ class Crawler:
 
     async def fetch_rendered(self, page: Page, url: str) -> Optional[str]:
         try:
+            if self._skip_page_requests is not None:
+                root = urlsplit(url)
+
+                async def guard_navigation(route: Route) -> None:
+                    request = route.request
+                    if request.is_navigation_request() and request.frame == page.main_frame:
+                        target = urlsplit(request.url)
+                        if (
+                            normalize_url(request.url) in (self._skip_page_requests or ())
+                            or (target.scheme, target.netloc) != (root.scheme, root.netloc)
+                        ):
+                            await route.abort()
+                            return
+                    await route.continue_()
+
+                await page.route("**/*", guard_navigation)
             # Honor the profile's Render/AJAX timeout (seconds → ms).
             timeout_ms = int(max(1.0, self.render_timeout_s) * 1000)
             await page.goto(url, timeout=timeout_ms, wait_until="networkidle")
@@ -858,7 +895,10 @@ class Crawler:
             await self._throttle()
             start_t = time.time()
             try:
-                response = await self.fetch_raw(http_client, url)
+                if self._skip_page_requests is not None:
+                    response = await self.fetch_raw(http_client, url, guard_page_redirects=True)
+                else:
+                    response = await self.fetch_raw(http_client, url)
             except Exception:
                 return None, [], [], [], "", None, None, None
 
@@ -1116,6 +1156,7 @@ class Crawler:
         visited: set[str] | None = None,
         resolved_start_url: str | None = None,
         visited_depths: dict[str, int] | None = None,
+        skip_addresses: set[str] | None = None,
     ) -> tuple[
         List[URLRow], List[UrlRenderDiffRow], List[ImageRef], List[StructuredDataRow]
     ]:
@@ -1126,6 +1167,7 @@ class Crawler:
         URLs remain in the durable frontier until that transaction commits.
         """
         restored = completed or []
+        self._skip_page_requests = None if skip_addresses is None else set(skip_addresses)
         all_urls = [page[0] for page in restored]
         all_diffs = [diff for page in restored for diff in page[1]]
         all_images = [image for page in restored for image in page[2]]
@@ -1152,7 +1194,7 @@ class Crawler:
             # The list IS the crawl: seed every supplied URL at depth 0. Include/
             # exclude never applies to list input (SF) — an uploaded URL is
             # deliberate — but the numeric limits still guard the run.
-            for lu in self.list_urls[: self.max_pages]:
+            for lu in self.list_urls:
                 nu = normalize_url(lu)
                 if nu not in self.visited and self._url_allowed(nu):
                     self.visited.add(nu)
@@ -1207,8 +1249,8 @@ class Crawler:
                             return [], [], [], []
 
                     if (self.discover_sitemap or self.sitemap_only) and not self.list_mode:
-                        for su in (await self._discover_sitemap_urls(client, start_url))[:self.max_pages]:
-                            if (su not in self.visited and self._in_scope(su)
+                        for su in await self._discover_sitemap_urls(client, start_url):
+                            if (su not in self.visited and self._in_site_scope(su) and self._in_scope(su)
                                     and self._url_allowed(su, 1)
                                     and await self._robots_allows(client, su)):
                                 self.visited.add(su)
@@ -1236,24 +1278,42 @@ class Crawler:
                     + self.axe_timeout_s * 2 + 30.0,
                 )
 
-                stored = {normalize_url(row.address) for row in all_urls}
-                publish_lock = asyncio.Lock()
+                stored = {normalize_url(row.address) for row in all_urls} | (skip_addresses or set())
+                self.visited.update(stored)
+                publish_lock = asyncio.Condition()
+                outstanding = 0
+
+                def budget_available() -> bool:
+                    return (
+                        len(all_urls) >= self.max_pages
+                        or len(all_urls) + outstanding < self.max_pages
+                    )
 
                 async def worker() -> None:
                     # Workers wait for work instead of exiting when the queue is
                     # momentarily empty: pages still being fetched by other
                     # workers will add more links. The crawl ends when every
                     # queued URL is done (queue.join below).
+                    nonlocal outstanding
                     while True:
                         url, depth = await queue.get()
+                        reserved = False
                         # Show this URL as in-flight for the live "now crawling" view.
                         in_flight = self.telemetry.setdefault("active", [])
                         in_flight.append(url)
                         try:
+                            async with publish_lock:
+                                await publish_lock.wait_for(budget_available)
+                                # Leave URLs skipped by the page budget pending in
+                                # SQLite. Reaching the cap is not processing a URL.
+                                if len(all_urls) >= self.max_pages:
+                                    return
+                                outstanding += 1
+                                reserved = True
                             result = None
                             # A restored final address may itself be queued behind a
                             # redirect alias. Its stored page still counts only once.
-                            if (len(all_urls) < self.max_pages and normalize_url(url) not in stored
+                            if (normalize_url(url) not in stored
                                     and (pending is None or await self._robots_allows(client, url))):
                                 try:
                                     result = await asyncio.wait_for(
@@ -1300,6 +1360,10 @@ class Crawler:
                                 else:
                                     self.telemetry["queue"] = queue.qsize()
                         finally:
+                            if reserved:
+                                async with publish_lock:
+                                    outstanding -= 1
+                                    publish_lock.notify_all()
                             if url in in_flight:
                                 in_flight.remove(url)
                             queue.task_done()
