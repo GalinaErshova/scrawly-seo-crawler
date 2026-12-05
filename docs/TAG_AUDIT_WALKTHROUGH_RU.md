@@ -19,7 +19,7 @@
 
 ## Работа с профилем
 
-Открыть «Параметры обхода → Контент → Длина тегов», выбрать профиль и сохранить значения. Ноль отключает соответствующую границу. Равенство границе допустимо. Новый обход сохраняет настройки. В карточке замечания видны URL и измеренные значения, в HTML-отчёте — число H1 по страницам. Для старых обходов пустые элементы могли быть потеряны. Изменение профиля не пересчитывает сохранённые результаты.
+Открыть «Параметры обхода → Контент → Длина тегов», выбрать профиль и сохранить значения. Ноль отключает соответствующую границу. Равенство границе допустимо. Новый обход сохраняет настройки. Для быстрого аудита и отдельного предпросмотра используется профиль по умолчанию. В карточке замечания видны URL и измеренные значения, в HTML-отчёте — число H1 по страницам. Для старых обходов пустые элементы могли быть потеряны. Изменение профиля не пересчитывает сохранённые результаты.
 
 ## Walkthrough
 
@@ -29,11 +29,12 @@
 |---|---|
 | python -m ruff check . | All checks passed! |
 | python -m mypy src tests --exclude '\.venv' --follow-imports=skip | Success: no issues found in 220 source files |
-| python -m pytest tests/ -q | 1001 passed in 22.90s |
+| python -m pytest tests/ -q | 1002 passed in 22.30s |
 | python -m mypy --strict src tests --follow-imports=skip | Found 15 errors in 13 files; те же замечания unused-ignore были на исходной рабочей копии |
 | npm run build (ui) | 736 modules transformed; built in 1.67s. Предупреждение Vite о размере части сборки. |
 | Chromium, собранное приложение и реальный локальный API | Rendered bounds: 16. title 50/65, description 130/160, H1 и H6 0/0. |
 | Chromium, профиль и карточка URL на тестовых данных | Обратный диапазон отклонён, ноль отключил одну границу, H6 max=37 сохранился. Для трёх H1, включая пустой, показано 3. |
+| Локальный API и три HTML-фикстуры через MockTransport/расширение respx | audit 1 complete; D12 count=0, D13 count=2, D21 H1 #2 6 chars/max 5. HTML report PASS. |
 | Тесты правил и интерфейса | Границы, кириллица, пустые заголовки, несколько H1 и индивидуальные настройки обхода проверены. |
 
 Документация поисковиков: [Google о title](https://developers.google.com/search/docs/appearance/title-link), [Google о description](https://developers.google.com/search/docs/appearance/snippet), [Яндекс о title](https://yandex.ru/support/webmaster/ru/search-results/title), [Яндекс о description](https://yandex.ru/support/webmaster/ru/indexing-options/description).

@@ -59,3 +59,21 @@ def test_profile_tag_ranges_validate_merged_bounds() -> None:
         assert (saved["title_min_chars"], saved["title_max_chars"]) == (12, 0)
     finally:
         client.delete(path)
+
+
+def test_default_profile_applies_to_quick_audit_and_standalone_preview() -> None:
+    from sentinelseo.web.api import _resolve_public_config
+
+    original = next(p["id"] for p in client.get("/api/profiles").json() if p["is_default"])
+    profile = client.post("/api/profiles", json={
+        "name": "Quick audit limits", "data": {"title_min_chars": 0, "title_max_chars": 2},
+    }).json()["id"]
+    try:
+        assert client.post(f"/api/profiles/{profile}/default").status_code == 200
+        assert _resolve_public_config({}, {})["title_max_chars"] == 2
+        assert _resolve_public_config({"title_max_chars": 3}, {})["title_max_chars"] == 3
+        data = client.post("/api/serp/preview", json={"rows": [{"title": "ABC"}]}).json()
+        assert data["rows"][0]["title_above_max"]
+    finally:
+        client.post(f"/api/profiles/{original}/default")
+        client.delete(f"/api/profiles/{profile}")

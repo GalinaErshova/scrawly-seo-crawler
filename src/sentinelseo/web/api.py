@@ -1784,10 +1784,18 @@ async def detect_endpoint(url: str) -> dict[str, Any]:
     return {"url": target, "detection": det.to_dict(), "preset": preset}
 
 
+def _default_profile_tag_limits(settings: dict[str, Any]) -> dict[str, int]:
+    with SessionLocal() as db:
+        profile = db.query(ConfigProfile).filter_by(is_default=True).first()
+        overrides = profile.data if profile and profile.data else {}
+        return resolve_tag_lengths({**settings, **overrides})
+
+
 def _resolve_public_config(data: dict[str, Any], preset: dict[str, Any]) -> dict[str, Any]:
     """Build a crawl config for a public audit: saved defaults <- detected preset
     <- any per-run overrides the user tweaked in the customize panel."""
     settings = {**CRAWL_CONFIG_DEFAULTS, **_load_settings()}
+    settings.update(_default_profile_tag_limits(settings))
     pc = preset.get("config") or {}
     if "exclude_patterns" in pc:
         settings["exclude_patterns"] = pc["exclude_patterns"]
@@ -2030,6 +2038,8 @@ async def start_audit(data: dict[str, Any], background_tasks: BackgroundTasks,
         pdb.close()
         if prof:
             settings = {**settings, **(prof.data or {})}
+    else:
+        settings.update(_default_profile_tag_limits(settings))
     # Per-run request fields override everything.
     # Carry the entire config surface: per-run request field wins, else the
     # resolved profile/settings value, else the default. (Adding a new key to
@@ -3594,7 +3604,7 @@ SERP_DESC_PX = 990
 
 def _preview_limits(crawl_id: int | None) -> dict[str, int]:
     if crawl_id is None:
-        return resolve_tag_lengths(_load_settings())
+        return _default_profile_tag_limits(_load_settings())
     with SessionLocal() as db:
         crawl = db.get(Crawl, crawl_id)
         if crawl is None:
